@@ -17,11 +17,7 @@ pub fn read() -> DocumentMut {
 }
 
 fn write(doc: &DocumentMut) {
-    let p = path();
-    if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(p, doc.to_string());
+    let _ = anima::util::atomic_write(&path(), doc.to_string().as_bytes());
 }
 
 fn table<'a>(doc: &'a mut DocumentMut, name: &str) -> &'a mut Table {
@@ -51,6 +47,70 @@ pub fn text(doc: &DocumentMut, section: &str, key: &str, default: &str) -> Strin
 pub fn set(section: &str, key: &str, value: impl Into<Value>) {
     let mut doc = read();
     table(&mut doc, section)[key] = Item::Value(value.into());
+    write(&doc);
+}
+
+/// Compare two directory strings after expanding `~` / relative paths and canonicalizing.
+pub fn same_dir_path(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let base = anima::util::config_dir();
+    let pa = anima::util::expand_path(a, Some(&base));
+    let pb = anima::util::expand_path(b, Some(&base));
+    let ca = std::fs::canonicalize(&pa).unwrap_or(pa);
+    let cb = std::fs::canonicalize(&pb).unwrap_or(pb);
+    ca == cb
+}
+
+/// Return `(dirs, customized)`: either the explicit `general.wallpaper_dirs` list from
+/// `config.toml`, or the active defaults when unset.
+pub fn wallpaper_dirs() -> (Vec<String>, bool) {
+    let doc = read();
+    if let Some(arr) = get(&doc, "general", "wallpaper_dirs").and_then(|v| v.as_array()) {
+        let dirs = arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        return (dirs, true);
+    }
+    let cfg = anima::config::Config::load(&path()).unwrap_or_default();
+    let defaults = cfg
+        .default_wallpaper_dirs()
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    (defaults, false)
+}
+
+/// Persist custom wallpaper directories (`Some(list)`) or clear the override (`None` = defaults).
+pub fn set_wallpaper_dirs(dirs: Option<&[String]>) {
+    let mut doc = read();
+    match dirs {
+        None => {
+            table(&mut doc, "general").remove("wallpaper_dirs");
+        }
+        Some(list) => {
+            let mut clean: Vec<String> = Vec::new();
+            for raw in list {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if !clean.iter().any(|existing| same_dir_path(existing, trimmed)) {
+                    clean.push(trimmed.to_string());
+                }
+            }
+            let mut arr = toml_edit::Array::new();
+            for d in clean {
+                arr.push(d);
+            }
+            table(&mut doc, "general")["wallpaper_dirs"] = Item::Value(Value::Array(arr));
+        }
+    }
     write(&doc);
 }
 

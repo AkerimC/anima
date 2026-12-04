@@ -417,16 +417,20 @@ pub(super) struct WeParticleSpec {
     spawn_accum: f32,
     life_min: f32,
     life_max: f32,
+    life_exp: f32,
     size_min: f32,
     size_max: f32,
+    size_exp: f32,
     vel_min: [f32; 2],
     vel_max: [f32; 2],
     color_min: [f32; 3],
     color_max: [f32; 3],
     color_mult: [f32; 3],
+    color_override: Option<[f32; 3]>,
     hsv_color: Option<HsvRange>,
     alpha_min: f32,
     alpha_max: f32,
+    alpha_exp: f32,
     rot_min: [f32; 3],
     rot_max: [f32; 3],
     ang_vel_min: f32,
@@ -454,6 +458,11 @@ pub(super) struct WeParticleSpec {
 }
 
 impl WeParticleSpec {
+    fn sample_exp_range(&mut self, min: f32, max: f32, exp: f32) -> f32 {
+        let u = self.next_f32().powf(exp);
+        min + u * (max - min)
+    }
+
     fn uses_audio(&self) -> bool {
         self.emitter_audio.is_some()
             || self.turbulence.as_ref().is_some_and(|t| t.audio.is_some())
@@ -534,11 +543,17 @@ impl WeParticleSpec {
         let ov_rate = ov_val("rate");
         let ov_count = ov_val("count");
         let ov_life = ov_val("lifetime");
-        let color_mult = ov
-            .and_then(|o| o.get("colorn").or_else(|| o.get("color")))
-            .or_else(|| obj.get("color"))
-            .map(|v| parse_color(&resolve_prop(v, props), [1.0, 1.0, 1.0]))
-            .unwrap_or([1.0, 1.0, 1.0]);
+        let color_override = ov
+            .and_then(|o| o.get("colorn"))
+            .map(|v| parse_color(&resolve_prop(v, props), [1.0, 1.0, 1.0]));
+        let color_mult = if color_override.is_some() {
+            [1.0, 1.0, 1.0]
+        } else {
+            ov.and_then(|o| o.get("color"))
+                .or_else(|| obj.get("color"))
+                .map(|v| parse_color(&resolve_prop(v, props), [1.0, 1.0, 1.0]))
+                .unwrap_or([1.0, 1.0, 1.0])
+        };
 
         let mut control_points = [ControlPointDef::default(); 8];
         if let Some(cps) = preset.get("controlpoint").and_then(|c| c.as_array()) {
@@ -659,8 +674,10 @@ impl WeParticleSpec {
 
         let mut life_min = 4.0f32;
         let mut life_max = 6.0f32;
+        let mut life_exp = 1.0f32;
         let mut size_min = 24.0f32;
         let mut size_max = 36.0f32;
+        let mut size_exp = 1.0f32;
         let mut vel_min = [0.0f32, 0.0];
         let mut vel_max = [0.0f32, 0.0];
         let mut color_min = [1.0f32, 1.0, 1.0];
@@ -668,6 +685,7 @@ impl WeParticleSpec {
         let mut hsv_color: Option<HsvRange> = None;
         let mut alpha_min = 0.6f32;
         let mut alpha_max = 1.0f32;
+        let mut alpha_exp = 1.0f32;
         let mut rot_min = [0.0f32; 3];
         let mut rot_max = [0.0f32; 3];
         let mut ang_vel_min = 0.0f32;
@@ -685,10 +703,12 @@ impl WeParticleSpec {
                     "lifetimerandom" => {
                         life_min = init.get("min").and_then(value_f32).unwrap_or(life_min);
                         life_max = init.get("max").and_then(value_f32).unwrap_or(life_max);
+                        life_exp = init.get("exponent").and_then(value_f32).unwrap_or(life_exp).max(0.01);
                     }
                     "sizerandom" => {
                         size_min = init.get("min").and_then(value_f32).unwrap_or(size_min);
                         size_max = init.get("max").and_then(value_f32).unwrap_or(size_max);
+                        size_exp = init.get("exponent").and_then(value_f32).unwrap_or(size_exp).max(0.01);
                     }
                     "velocityrandom" => {
                         if let Some(vmin) = init.get("min") {
@@ -753,6 +773,11 @@ impl WeParticleSpec {
                     "alpharandom" => {
                         alpha_min = init.get("min").and_then(value_f32).unwrap_or(alpha_min);
                         alpha_max = init.get("max").and_then(value_f32).unwrap_or(alpha_max);
+                        alpha_exp = init
+                            .get("exponent")
+                            .and_then(value_f32)
+                            .unwrap_or(alpha_exp)
+                            .max(0.01);
                     }
                     "rotationrandom" => {
                         let has_min = init.get("min").is_some();
@@ -850,8 +875,8 @@ impl WeParticleSpec {
 
         let mut gravity = [0.0f32, 0.0];
         let mut drag = 0.0f32;
-        let mut fade_in_time = 0.1f32;
-        let mut fade_out_time = 0.8f32;
+        let mut fade_in_time = 0.0f32;
+        let mut fade_out_time = 1.0f32;
         let mut size_change: Option<ScalarChangeOp> = None;
         let mut alpha_change: Option<ScalarChangeOp> = None;
         let mut color_change: Option<ColorChangeOp> = None;
@@ -915,12 +940,12 @@ impl WeParticleSpec {
                         fade_in_time = op
                             .get("fadeintime")
                             .and_then(value_f32)
-                            .unwrap_or(0.1)
+                            .unwrap_or(0.5)
                             .clamp(0.0, 1.0);
                         fade_out_time = op
                             .get("fadeouttime")
                             .and_then(value_f32)
-                            .unwrap_or(0.8)
+                            .unwrap_or(0.5)
                             .clamp(0.0, 1.0);
                     }
                     "sizechange" => {
@@ -1153,11 +1178,13 @@ impl WeParticleSpec {
         let scaled_max = ((max_count as f32) * ov_count.max(0.0))
             .round()
             .clamp(0.0, 500.0) as usize;
-        let scaled_rate = (spawn_rate * ov_rate.max(0.0)).max(0.0);
+        let scaled_rate = (spawn_rate * ov_rate.max(0.0) * ov_count.max(0.0)).max(0.0);
         let steady_count = if scaled_max == 0 {
             0
         } else if instantaneous > 0 {
-            instantaneous.clamp(1, scaled_max)
+            ((instantaneous as f32) * ov_count.max(0.0))
+                .round()
+                .clamp(0.0, scaled_max as f32) as usize
         } else if scaled_rate <= 0.0 {
             0
         } else {
@@ -1185,16 +1212,20 @@ impl WeParticleSpec {
             spawn_accum: 0.0,
             life_min,
             life_max,
+            life_exp,
             size_min,
             size_max,
+            size_exp,
             vel_min,
             vel_max,
             color_min,
             color_max,
             color_mult,
+            color_override,
             hsv_color,
             alpha_min,
             alpha_max,
+            alpha_exp,
             rot_min,
             rot_max,
             ang_vel_min,
@@ -1344,13 +1375,13 @@ impl WeParticleSpec {
             }
         }
 
-        let size = self.size_min + self.next_f32() * (self.size_max - self.size_min);
-        let alpha = self.alpha_min + self.next_f32() * (self.alpha_max - self.alpha_min);
+        let size = self.sample_exp_range(self.size_min, self.size_max, self.size_exp);
+        let alpha = self.sample_exp_range(self.alpha_min, self.alpha_max, self.alpha_exp);
         let rot_x = self.rot_min[0] + self.next_f32() * (self.rot_max[0] - self.rot_min[0]);
         let rot_y = self.rot_min[1] + self.next_f32() * (self.rot_max[1] - self.rot_min[1]);
         let rot = self.rot_min[2] + self.next_f32() * (self.rot_max[2] - self.rot_min[2]);
         let ang_vel = self.ang_vel_min + self.next_f32() * (self.ang_vel_max - self.ang_vel_min);
-        let lifetime = (self.life_min + self.next_f32() * (self.life_max - self.life_min)).max(0.1);
+        let lifetime = self.sample_exp_range(self.life_min, self.life_max, self.life_exp).max(0.1);
         let tc = self.next_f32();
         let base_color = if let Some(hsv) = self.hsv_color {
             let h = hsv.hue_min + self.next_f32() * (hsv.hue_max - hsv.hue_min);
@@ -1364,11 +1395,19 @@ impl WeParticleSpec {
                 self.color_min[2] + tc * (self.color_max[2] - self.color_min[2]),
             ]
         };
-        let color = [
-            base_color[0] * self.color_mult[0],
-            base_color[1] * self.color_mult[1],
-            base_color[2] * self.color_mult[2],
-        ];
+        let color = if let Some(ov_c) = self.color_override {
+            [
+                ov_c[0] * self.color_mult[0],
+                ov_c[1] * self.color_mult[1],
+                ov_c[2] * self.color_mult[2],
+            ]
+        } else {
+            [
+                base_color[0] * self.color_mult[0],
+                base_color[1] * self.color_mult[1],
+                base_color[2] * self.color_mult[2],
+            ]
+        };
         let phase = self.next_f32() * std::f32::consts::TAU;
         let osc_seed = self.next_f32();
         let frame_seed = (self.next_f32() * 1024.0) as u32;
@@ -1523,9 +1562,8 @@ impl Emitter {
         }
         // Dark-tinted particles (e.g. `colorn: "0 0 0"` on the Death half of
         // `Life / Death`) must alpha-blend rather than add zero RGB.
-        if spec.color_mult[0] + spec.color_mult[1] + spec.color_mult[2] < 0.25
-            && blend == LayerBlend::Additive
-        {
+        let eff_col = spec.color_override.unwrap_or(spec.color_mult);
+        if eff_col[0] + eff_col[1] + eff_col[2] < 0.25 && blend == LayerBlend::Additive {
             blend = LayerBlend::Normal;
         }
 
@@ -1758,7 +1796,21 @@ impl Emitter {
 
     pub(super) fn update_instance_override(&mut self, key: &str, value: &serde_json::Value) {
         match key {
-            "color" | "colorn" => {
+            "colorn" => {
+                let c = super::scenescript::prop_vec3(value, [1.0, 1.0, 1.0]);
+                if let Some(spec) = &mut self.we_spec {
+                    spec.color_override = Some(c);
+                    let tint = spec.color_mult;
+                    for p in &mut self.particles {
+                        p.color = [c[0] * tint[0], c[1] * tint[1], c[2] * tint[2]];
+                    }
+                } else {
+                    for p in &mut self.particles {
+                        p.color = c;
+                    }
+                }
+            }
+            "color" => {
                 let c = super::scenescript::prop_vec3(value, [1.0, 1.0, 1.0]);
                 self.update_color_mult(c);
             }
@@ -1808,13 +1860,20 @@ impl Emitter {
 
     pub(super) fn update_color_mult(&mut self, color_mult: [f32; 3]) {
         if let Some(spec) = &mut self.we_spec {
-            spec.color_mult = color_mult;
-            for p in &mut self.particles {
-                p.color = [
-                    p.base_color[0] * color_mult[0],
-                    p.base_color[1] * color_mult[1],
-                    p.base_color[2] * color_mult[2],
-                ];
+            if spec.color_override.is_some() {
+                spec.color_override = Some(color_mult);
+                for p in &mut self.particles {
+                    p.color = color_mult;
+                }
+            } else {
+                spec.color_mult = color_mult;
+                for p in &mut self.particles {
+                    p.color = [
+                        p.base_color[0] * color_mult[0],
+                        p.base_color[1] * color_mult[1],
+                        p.base_color[2] * color_mult[2],
+                    ];
+                }
             }
         } else {
             for p in &mut self.particles {
@@ -1873,6 +1932,7 @@ impl Emitter {
                     .clamp(0.0, 2000.0) as usize;
             let effective_rate = (spec.spawn_rate
                 * self.live_rate_mult
+                * self.live_count_mult
                 * self.child_probability
                 * emitter_audio_mult)
                 .max(0.0);
@@ -1881,7 +1941,9 @@ impl Emitter {
                 spec.spawn_accum = 0.0;
             } else if spec.instantaneous > 0 {
                 if self.live_rate_mult > 0.0 {
-                    let target = spec.instantaneous.min(effective_max);
+                    let target = ((spec.instantaneous as f32) * self.live_count_mult)
+                        .round()
+                        .clamp(0.0, effective_max as f32) as usize;
                     let need = target.saturating_sub(self.particles.len()).min(64);
                     for k in 0..need {
                         let anchor = spawn_anchors.and_then(|(ancs, _)| {
@@ -2114,13 +2176,11 @@ impl Emitter {
                 let col = if let Some(cc) = spec.color_change {
                     let u = ((t_norm - cc.start_time) / (cc.end_time - cc.start_time).max(1e-4))
                         .clamp(0.0, 1.0);
+                    let mult = spec.color_override.unwrap_or(spec.color_mult);
                     [
-                        (cc.start_value[0] + u * (cc.end_value[0] - cc.start_value[0]))
-                            * spec.color_mult[0],
-                        (cc.start_value[1] + u * (cc.end_value[1] - cc.start_value[1]))
-                            * spec.color_mult[1],
-                        (cc.start_value[2] + u * (cc.end_value[2] - cc.start_value[2]))
-                            * spec.color_mult[2],
+                        (cc.start_value[0] + u * (cc.end_value[0] - cc.start_value[0])) * mult[0],
+                        (cc.start_value[1] + u * (cc.end_value[1] - cc.start_value[1])) * mult[1],
+                        (cc.start_value[2] + u * (cc.end_value[2] - cc.start_value[2])) * mult[2],
                     ]
                 } else {
                     p.color
@@ -2794,5 +2854,124 @@ mod tests {
             &mut scratch,
         );
         assert!(paused.particles.len() >= 1, "ov_rate=0/ov_count=0 must recover after override");
+    }
+
+    #[test]
+    fn we_particle_count_override_scales_rate_and_alphafade_defaults_to_half() {
+        let preset_with_fade = serde_json::json!({
+            "maxcount": 500,
+            "emitter": [{ "name": "sphererandom", "distancemax": 20, "rate": 10 }],
+            "initializer": [
+                { "name": "lifetimerandom", "min": 2.0, "max": 2.0 },
+                { "name": "alpharandom", "min": 1.0, "max": 1.0 }
+            ],
+            "operator": [
+                { "name": "alphafade", "fadeintime": 0.5 }
+            ]
+        });
+        let mut em = make_test_emitter(
+            preset_with_fade.clone(),
+            serde_json::json!({ "instanceoverride": { "count": 0.2 } }),
+            Affine::identity(),
+        );
+        // rate=10 * count=0.2 = 2/s * avg_life=2s => steady_count=4 (not 20).
+        assert_eq!(em.particles.len(), 4);
+
+        // Continuous spawning uses rate * live_count_mult: clear particles, advance 1.0s => 2 spawns.
+        em.particles.clear();
+        let spec0 = [0.0f32; 64];
+        let mut scratch = Vec::new();
+        for step in 0..20 {
+            em.update_and_pack(
+                0.05,
+                step as f32 * 0.05,
+                [1920.0, 1080.0],
+                [0.0; 4],
+                &spec0,
+                [0.0, 0.0],
+                [0.0, 0.0],
+                None,
+                &mut scratch,
+            );
+        }
+        assert_eq!(em.particles.len(), 2, "expected rate*count = 2 spawns/s over 1.0s");
+
+        // Omitted fadeouttime in alphafade defaults to 0.5: at t_norm = 0.75, alpha = 0.5.
+        let spec_ref = em.we_spec.as_ref().unwrap().clone();
+        let mut p = em.particles.pop().unwrap();
+        p.age = 0.75 * p.lifetime;
+        p.alpha = 1.0;
+        em.particles.clear();
+        em.particles.push(p);
+        em.we_spec.as_mut().unwrap().fade_out_time = spec_ref.fade_out_time;
+        em.update_and_pack(
+            0.0,
+            0.0,
+            [1920.0, 1080.0],
+            [0.0; 4],
+            &spec0,
+            [0.0, 0.0],
+            [0.0, 0.0],
+            None,
+            &mut scratch,
+        );
+        assert!(
+            (scratch[9] - 0.5).abs() < 1e-3,
+            "expected alphafade default fadeouttime=0.5 -> alpha=0.5 at t_norm=0.75, got {}",
+            scratch[9]
+        );
+
+        // Missing alphafade operator does not fade at start or end of life.
+        let preset_no_fade = serde_json::json!({
+            "maxcount": 10,
+            "emitter": [{ "name": "sphererandom", "distancemax": 20, "rate": 5 }],
+            "initializer": [
+                { "name": "lifetimerandom", "min": 2.0, "max": 2.0 },
+                { "name": "alpharandom", "min": 0.8, "max": 0.8 }
+            ]
+        });
+        let mut em_no = make_test_emitter(preset_no_fade, serde_json::json!({}), Affine::identity());
+        em_no.particles[0].age = 0.05 * em_no.particles[0].lifetime;
+        em_no.update_and_pack(
+            0.0,
+            0.0,
+            [1920.0, 1080.0],
+            [0.0; 4],
+            &spec0,
+            [0.0, 0.0],
+            [0.0, 0.0],
+            None,
+            &mut scratch,
+        );
+        assert!((scratch[9] - 0.8).abs() < 1e-4, "expected no fade, got {}", scratch[9]);
+    }
+
+    #[test]
+    fn we_particle_colorn_replaces_colorrandom_and_exponent_skews_alpha() {
+        let preset = serde_json::json!({
+            "maxcount": 64,
+            "emitter": [{ "name": "sphererandom", "distancemax": 20, "rate": 32 }],
+            "initializer": [
+                { "name": "lifetimerandom", "min": 2.0, "max": 2.0 },
+                { "name": "colorrandom", "min": "0 255 0", "max": "0 255 0" },
+                { "name": "alpharandom", "min": 0.0, "max": 1.0, "exponent": 2.0 }
+            ]
+        });
+        let em = make_test_emitter(
+            preset,
+            serde_json::json!({ "instanceoverride": { "colorn": "0 0 1" } }),
+            Affine::identity(),
+        );
+        assert!(!em.particles.is_empty());
+        for p in &em.particles {
+            assert!(
+                p.color[0].abs() < 1e-4 && p.color[1].abs() < 1e-4 && (p.color[2] - 1.0).abs() < 1e-4,
+                "expected colorn to replace green colorrandom with pure blue, got {:?}",
+                p.color
+            );
+        }
+        let mean_alpha = em.particles.iter().map(|p| p.alpha).sum::<f32>() / em.particles.len() as f32;
+        // E[u^2] = 1/3 ~ 0.333, clearly below unskewed midpoint 0.5.
+        assert!(mean_alpha < 0.43, "expected exponent=2 to skew mean alpha < 0.43, got {mean_alpha}");
     }
 }

@@ -2,6 +2,7 @@
 //! folder provide, as a grid of previews.  Clicking one applies it to the
 //! focused monitor through the daemon's control socket.
 
+use crate::config;
 use crate::daemon;
 use crate::pages::{Debounce, Ui};
 use adw::prelude::*;
@@ -20,7 +21,13 @@ const THUMB_W: i32 = 204;
 const THUMB_H: i32 = 115;
 
 fn crop_preview_rgba(path: &Path, tw: u32, th: u32) -> Option<(Vec<u8>, u32, u32)> {
-    let img = image::open(path).ok()?.into_rgba8();
+    let img = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()?
+        .into_rgba8();
     let (iw, ih) = img.dimensions();
     if iw == 0 || ih == 0 {
         return None;
@@ -56,7 +63,7 @@ fn preview_pool() -> &'static mpsc::Sender<PreviewJob> {
     POOL.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<PreviewJob>();
         let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
-        for _ in 0..2 {
+        for _ in 0..4 {
             let rx = std::sync::Arc::clone(&rx);
             let _ = std::thread::Builder::new()
                 .name("anima-preview".into())
@@ -74,30 +81,10 @@ fn preview_pool() -> &'static mpsc::Sender<PreviewJob> {
     })
 }
 
-/// Local wallpapers first, then the Steam Workshop, de-duplicated by path.
+/// Scan configured wallpaper directories (or defaults when unset), de-duplicated.
 fn collect() -> Vec<Wallpaper> {
-    let cfg = anima::config::Config::load(&anima::util::config_path()).unwrap_or_default();
-    let mut items: Vec<Wallpaper> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut push = |wp: Wallpaper| {
-        if seen.insert(wp.entry.clone()) {
-            items.push(wp);
-        }
-    };
-    for path in wallpaper::scan(&cfg.wallpapers_dir()).into_values() {
-        if let Ok(wp) = Wallpaper::resolve(&path) {
-            push(wp);
-        }
-    }
-    for path in wallpaper::scan(Path::new("examples/wallpapers")).into_values() {
-        if let Ok(wp) = Wallpaper::resolve(&path) {
-            push(wp);
-        }
-    }
-    for wp in wallpaper::scan_workshop() {
-        push(wp);
-    }
-    items
+    let cfg = Config::load(&anima::util::config_path()).unwrap_or_default();
+    wallpaper::collect_from_dirs(&cfg.scan_dirs())
 }
 
 fn kind_badge(kind: &str) -> &'static str {
@@ -213,9 +200,10 @@ fn parse_daemon_props(
     let monitors = data?.get("monitors")?.as_array()?;
     let entry = match_wallpaper
         .and_then(|target| {
-            monitors
-                .iter()
-                .find(|m| m.get("wallpaper").and_then(|w| w.as_str()) == Some(target))
+            monitors.iter().find(|m| {
+                m.get("entry").and_then(|w| w.as_str()) == Some(target)
+                    || m.get("wallpaper").and_then(|w| w.as_str()) == Some(target)
+            })
         })
         .or_else(|| monitors.first())?;
     let monitor = entry.get("monitor")?.as_str()?.to_string();
@@ -1300,7 +1288,7 @@ fn build_prop_row(
 
 fn apply(ui: &Rc<Ui>, wp: &Wallpaper, button: gtk::Button, inspector: &Inspector) {
     inspector.load_wallpaper(wp, None, None, None);
-    let path = wp.root.display().to_string();
+    let path = wp.set_target_path().display().to_string();
     let entry_path = wp.entry.clone();
     let entry_str = wp.entry.display().to_string();
     let title = wp.title.clone();
@@ -1369,16 +1357,35 @@ fn mark_current(
         let status = ipc::request(&anima::util::socket_path(), &Request::Status { monitor: None })
             .ok()
             .and_then(|r| r.data);
-        let first_mon = status
+        let focused = status
             .as_ref()
-            .and_then(|d| d.get("monitors")?.as_array()?.first())
+            .and_then(|d| d.get("focused_monitor")?.as_str())
+            .map(str::to_string);
+        let target_mon = status
+            .as_ref()
+            .and_then(|d| {
+                let mons = d.get("monitors")?.as_array()?;
+                focused
+                    .as_deref()
+                    .and_then(|f| {
+                        mons.iter().find(|m| {
+                            m.get("name").or_else(|| m.get("monitor")).and_then(|v| v.as_str()) == Some(f)
+                        })
+                    })
+                    .or_else(|| mons.first())
+            })
             .cloned();
-        let current = first_mon
+        let current = target_mon
             .as_ref()
             .and_then(|m| m.get("wallpaper")?.as_str().map(str::to_string));
-        let mon_name = first_mon
+        let mon_name = target_mon
             .as_ref()
-            .and_then(|m| m.get("monitor")?.as_str().map(str::to_string));
+            .and_then(|m| {
+                m.get("name")
+                    .or_else(|| m.get("monitor"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            });
         let daemon_props = if let Some(ref cur) = current {
             ipc::request(
                 &anima::util::socket_path(),
@@ -1430,6 +1437,10 @@ pub fn page(ui: &Rc<Ui>) -> gtk::Widget {
         .icon_name("view-refresh-symbolic")
         .tooltip_text("Rescan wallpapers")
         .build();
+    let folders = gtk::Button::builder()
+        .icon_name("folder-open-symbolic")
+        .tooltip_text("Manage wallpaper folders")
+        .build();
 
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     bar.add_css_class("bottom-bar");
@@ -1440,6 +1451,7 @@ pub fn page(ui: &Rc<Ui>) -> gtk::Widget {
     bar.append(&search);
     bar.append(&count);
     bar.append(&rescan);
+    bar.append(&folders);
 
     let flow = gtk::FlowBox::builder()
         .selection_mode(gtk::SelectionMode::None)
@@ -1479,7 +1491,7 @@ pub fn page(ui: &Rc<Ui>) -> gtk::Widget {
 
     let cards: Rc<RefCell<Vec<(gtk::Button, Wallpaper)>>> = Rc::default();
 
-    let populate = {
+    let populate: Rc<dyn Fn()> = Rc::new({
         let ui = ui.clone();
         let flow = flow.clone();
         let count = count.clone();
@@ -1529,11 +1541,15 @@ pub fn page(ui: &Rc<Ui>) -> gtk::Widget {
             }
             mark_current(&ui, &cards, &inspector);
         }
-    };
+    });
+    *ui.refresh_library.borrow_mut() = Some(populate.clone());
     populate();
 
     let rebuild = populate.clone();
     rescan.connect_clicked(move |_| rebuild());
+    let ui_folders = ui.clone();
+    let folders_btn = folders.clone();
+    folders.connect_clicked(move |_| open_folders_dialog(&ui_folders, &folders_btn));
 
     let flow2 = flow.clone();
     let cards2 = cards.clone();
@@ -1547,4 +1563,435 @@ pub fn page(ui: &Rc<Ui>) -> gtk::Widget {
     });
 
     page.upcast()
+}
+
+type RebuildSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+
+fn default_browse_dir() -> Option<std::path::PathBuf> {
+    let cfg_dir = Config::load(&anima::util::config_path())
+        .unwrap_or_default()
+        .wallpapers_dir();
+    [
+        cfg_dir,
+        anima::util::expand_path("~/Pictures/Wallpapers", None),
+        anima::util::expand_path("~/Pictures", None),
+        anima::util::expand_path("~", None),
+    ]
+    .into_iter()
+    .find(|p| p.is_dir())
+}
+
+fn choose_folder(
+    parent_widget: &impl IsA<gtk::Widget>,
+    title: &str,
+    initial: Option<&Path>,
+    on_picked: impl FnOnce(String) + 'static,
+) {
+    let dialog = gtk::FileDialog::builder().title(title).modal(true).build();
+    if let Some(dir) = initial.filter(|p| p.is_dir()) {
+        dialog.set_initial_folder(Some(&gtk::gio::File::for_path(dir)));
+    }
+    let win = parent_widget
+        .root()
+        .and_then(|r| r.downcast::<gtk::Window>().ok());
+    dialog.select_folder(win.as_ref(), gtk::gio::Cancellable::NONE, move |res| {
+        if let Ok(file) = res
+            && let Some(path) = file.path()
+        {
+            on_picked(path.to_string_lossy().into_owned());
+        }
+    });
+}
+
+fn choose_wallpaper_files(
+    parent_widget: &impl IsA<gtk::Widget>,
+    title: &str,
+    initial: Option<&Path>,
+    on_picked: impl FnOnce(Vec<String>) + 'static,
+) {
+    let filter = gtk::FileFilter::new();
+    filter.set_name(Some("Wallpapers (Images, Videos, Shaders, Scenes)"));
+    for ext in [
+        "png", "jpg", "jpeg", "webp", "gif", "bmp", "tga", "ico", "pnm", "hdr", "tex",
+        "mp4", "webm", "mkv", "mov", "avi", "m4v", "ogv",
+        "frag", "glsl", "html", "htm", "pkg", "json", "toml",
+    ] {
+        filter.add_suffix(ext);
+    }
+    let dialog = gtk::FileDialog::builder()
+        .title(title)
+        .modal(true)
+        .default_filter(&filter)
+        .build();
+    if let Some(dir) = initial.filter(|p| p.is_dir()) {
+        dialog.set_initial_folder(Some(&gtk::gio::File::for_path(dir)));
+    }
+    let win = parent_widget
+        .root()
+        .and_then(|r| r.downcast::<gtk::Window>().ok());
+    dialog.open_multiple(win.as_ref(), gtk::gio::Cancellable::NONE, move |res| {
+        if let Ok(files) = res {
+            let mut paths = Vec::with_capacity(files.n_items() as usize);
+            for i in 0..files.n_items() {
+                if let Some(file) = files.item(i).and_downcast::<gtk::gio::File>()
+                    && let Some(path) = file.path()
+                {
+                    paths.push(path.to_string_lossy().into_owned());
+                }
+            }
+            if !paths.is_empty() {
+                on_picked(paths);
+            }
+        }
+    });
+}
+
+fn commit_folders_update(
+    ui: &Ui,
+    dirs: &[String],
+    rebuild_slot: &RebuildSlot,
+) {
+    config::set_wallpaper_dirs(Some(dirs));
+    if let Some(f) = rebuild_slot.borrow().as_ref().cloned() {
+        f();
+    }
+    ui.notify_wallpaper_dirs_changed();
+}
+
+/// Modal dialog to view, add, edit, remove, and reset wallpaper scan folders and files.
+pub(crate) fn open_folders_dialog(ui: &Rc<Ui>, parent: &impl IsA<gtk::Widget>) {
+    let dlg = adw::Dialog::builder()
+        .title("Wallpaper Folders")
+        .content_width(620)
+        .follows_content_size(true)
+        .build();
+
+    let esc = gtk::EventControllerKey::new();
+    esc.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let dlg_esc = dlg.clone();
+    esc.connect_key_pressed(move |_, key, _, _| {
+        if key == gdk::Key::Escape {
+            dlg_esc.close();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    dlg.add_controller(esc);
+
+    let list_group = adw::PreferencesGroup::builder()
+        .title("Active Sources")
+        .build();
+    let reset_btn = gtk::Button::builder()
+        .label("Reset defaults")
+        .valign(gtk::Align::Center)
+        .build();
+    reset_btn.add_css_class("flat");
+    list_group.set_header_suffix(Some(&reset_btn));
+
+    let list_box = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .build();
+    list_box.add_css_class("boxed-list");
+    list_group.add(&list_box);
+
+    let rebuild_slot: RebuildSlot = Rc::new(RefCell::new(None));
+    let rebuild: Rc<dyn Fn()> = Rc::new({
+        let ui = ui.clone();
+        let list_group = list_group.clone();
+        let list_box = list_box.clone();
+        let reset_btn = reset_btn.clone();
+        let rebuild_slot = rebuild_slot.clone();
+        move || {
+            while let Some(child) = list_box.first_child() {
+                list_box.remove(&child);
+            }
+            let (dirs, customized) = config::wallpaper_dirs();
+            reset_btn.set_sensitive(customized);
+            let desc = if !customized {
+                "Using default folders (primary Wallpapers folder + detected Steam Workshop)."
+            } else if dirs.is_empty() {
+                "Custom list is empty. Add a folder or file below, or click Reset defaults."
+            } else {
+                "Scanning these custom folders and files from top to bottom."
+            };
+            list_group.set_description(Some(desc));
+
+            if dirs.is_empty() {
+                let empty_row = adw::ActionRow::builder()
+                    .title("No folders or files configured")
+                    .subtitle("Add a folder or image/media file below, or click Reset defaults.")
+                    .use_markup(false)
+                    .build();
+                empty_row.set_activatable(false);
+                list_box.append(&empty_row);
+                return;
+            }
+
+            let config_base = anima::util::config_dir();
+            for (idx, dir_str) in dirs.iter().enumerate() {
+                let expanded = anima::util::expand_path(dir_str, Some(&config_base));
+                let is_dir = expanded.is_dir();
+                let is_file = expanded.is_file();
+                let title = if is_dir {
+                    format!("Folder {}", idx + 1)
+                } else if is_file {
+                    format!("File {}", idx + 1)
+                } else {
+                    format!("Path {} (not found)", idx + 1)
+                };
+                let row = adw::EntryRow::builder()
+                    .title(title)
+                    .text(dir_str)
+                    .use_markup(false)
+                    .show_apply_button(true)
+                    .build();
+
+                // Inline edit confirmed via Enter or checkmark button.
+                {
+                    let ui = ui.clone();
+                    let rebuild_slot = rebuild_slot.clone();
+                    let old_text = dir_str.clone();
+                    row.connect_apply(move |entry| {
+                        let new_path = entry.text().trim().to_string();
+                        if new_path.is_empty() {
+                            entry.set_text(&old_text);
+                            ui.say("Enter a valid path or click Remove");
+                            return;
+                        }
+                        let (mut current, _) = config::wallpaper_dirs();
+                        if idx >= current.len() {
+                            return;
+                        }
+                        let dup = current
+                            .iter()
+                            .enumerate()
+                            .any(|(i, existing)| i != idx && config::same_dir_path(existing, &new_path));
+                        if dup {
+                            entry.set_text(&old_text);
+                            ui.say("Path is already in the list");
+                            return;
+                        }
+                        current[idx] = new_path;
+                        commit_folders_update(&ui, &current, &rebuild_slot);
+                    });
+                }
+
+                // Replace folder path using the native folder chooser.
+                let browse_btn = gtk::Button::builder()
+                    .icon_name("folder-open-symbolic")
+                    .tooltip_text("Choose folder…")
+                    .valign(gtk::Align::Center)
+                    .build();
+                browse_btn.add_css_class("flat");
+                {
+                    let ui = ui.clone();
+                    let rebuild_slot = rebuild_slot.clone();
+                    let btn_ref = browse_btn.clone();
+                    let initial_dir = if is_dir {
+                        Some(expanded.clone())
+                    } else if is_file {
+                        expanded.parent().map(Path::to_path_buf)
+                    } else {
+                        default_browse_dir()
+                    };
+                    browse_btn.connect_clicked(move |_| {
+                        let ui = ui.clone();
+                        let rebuild_slot = rebuild_slot.clone();
+                        choose_folder(&btn_ref, "Choose Wallpaper Folder", initial_dir.as_deref(), move |chosen| {
+                            let (mut current, _) = config::wallpaper_dirs();
+                            if idx >= current.len() {
+                                return;
+                            }
+                            let dup = current
+                                .iter()
+                                .enumerate()
+                                .any(|(i, existing)| i != idx && config::same_dir_path(existing, &chosen));
+                            if dup {
+                                ui.say("Path is already in the list");
+                                return;
+                            }
+                            current[idx] = chosen;
+                            commit_folders_update(&ui, &current, &rebuild_slot);
+                        });
+                    });
+                }
+                row.add_suffix(&browse_btn);
+
+                // Remove folder/file from the active list.
+                let remove_btn = gtk::Button::builder()
+                    .icon_name("user-trash-symbolic")
+                    .tooltip_text("Remove")
+                    .valign(gtk::Align::Center)
+                    .build();
+                remove_btn.add_css_class("flat");
+                {
+                    let ui = ui.clone();
+                    let rebuild_slot = rebuild_slot.clone();
+                    remove_btn.connect_clicked(move |_| {
+                        let (mut current, _) = config::wallpaper_dirs();
+                        if idx < current.len() {
+                            current.remove(idx);
+                            commit_folders_update(&ui, &current, &rebuild_slot);
+                        }
+                    });
+                }
+                row.add_suffix(&remove_btn);
+
+                list_box.append(&row);
+            }
+        }
+    });
+    *rebuild_slot.borrow_mut() = Some(rebuild.clone());
+    rebuild();
+
+    {
+        let ui = ui.clone();
+        let rebuild_slot = rebuild_slot.clone();
+        reset_btn.connect_clicked(move |_| {
+            config::set_wallpaper_dirs(None);
+            if let Some(f) = rebuild_slot.borrow().as_ref().cloned() {
+                f();
+            }
+            ui.notify_wallpaper_dirs_changed();
+            ui.say("Wallpaper folders reset to defaults");
+        });
+    }
+
+    let add_group = adw::PreferencesGroup::builder()
+        .title("Add Wallpapers")
+        .build();
+
+    let browse_add_row = adw::ActionRow::builder()
+        .title("Add folder…")
+        .subtitle("Scan all images, videos, shaders, and scenes in a folder")
+        .use_markup(false)
+        .activatable(true)
+        .build();
+    browse_add_row.add_suffix(&gtk::Image::from_icon_name("list-add-symbolic"));
+    {
+        let ui = ui.clone();
+        let rebuild_slot = rebuild_slot.clone();
+        let row_ref = browse_add_row.clone();
+        browse_add_row.connect_activated(move |_| {
+            let ui = ui.clone();
+            let rebuild_slot = rebuild_slot.clone();
+            let initial = default_browse_dir();
+            choose_folder(&row_ref, "Add Wallpaper Folder", initial.as_deref(), move |chosen| {
+                let (mut current, _) = config::wallpaper_dirs();
+                if current
+                    .iter()
+                    .any(|existing| config::same_dir_path(existing, &chosen))
+                {
+                    ui.say("Path is already in the list");
+                    return;
+                }
+                current.push(chosen);
+                commit_folders_update(&ui, &current, &rebuild_slot);
+            });
+        });
+    }
+    add_group.add(&browse_add_row);
+
+    let add_files_row = adw::ActionRow::builder()
+        .title("Add image / media file(s)…")
+        .subtitle("Select .png, .jpg, .webp, .gif, .mp4, .frag files directly")
+        .use_markup(false)
+        .activatable(true)
+        .build();
+    add_files_row.add_suffix(&gtk::Image::from_icon_name("insert-image-symbolic"));
+    {
+        let ui = ui.clone();
+        let rebuild_slot = rebuild_slot.clone();
+        let row_ref = add_files_row.clone();
+        add_files_row.connect_activated(move |_| {
+            let ui = ui.clone();
+            let rebuild_slot = rebuild_slot.clone();
+            let initial = default_browse_dir();
+            choose_wallpaper_files(
+                &row_ref,
+                "Add Wallpaper Files",
+                initial.as_deref(),
+                move |chosen_files| {
+                    let (mut current, _) = config::wallpaper_dirs();
+                    let mut added = 0usize;
+                    for path in chosen_files {
+                        if !current
+                            .iter()
+                            .any(|existing| config::same_dir_path(existing, &path))
+                        {
+                            current.push(path);
+                            added += 1;
+                        }
+                    }
+                    if added == 0 {
+                        ui.say("Selected file(s) already in list");
+                        return;
+                    }
+                    commit_folders_update(&ui, &current, &rebuild_slot);
+                },
+            );
+        });
+    }
+    add_group.add(&add_files_row);
+
+    let manual_add_row = adw::EntryRow::builder()
+        .title("Add by path (folder or file)")
+        .use_markup(false)
+        .show_apply_button(true)
+        .build();
+    {
+        let ui = ui.clone();
+        let rebuild_slot = rebuild_slot.clone();
+        manual_add_row.connect_apply(move |entry| {
+            let new_path = entry.text().trim().to_string();
+            if new_path.is_empty() {
+                return;
+            }
+            let (mut current, _) = config::wallpaper_dirs();
+            if current
+                .iter()
+                .any(|existing| config::same_dir_path(existing, &new_path))
+            {
+                ui.say("Path is already in the list");
+                return;
+            }
+            current.push(new_path);
+            entry.set_text("");
+            commit_folders_update(&ui, &current, &rebuild_slot);
+        });
+    }
+    add_group.add(&manual_add_row);
+
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 18);
+    content.append(&list_group);
+    content.append(&add_group);
+
+    let clamp = adw::Clamp::builder()
+        .maximum_size(580)
+        .child(&content)
+        .build();
+    clamp.set_margin_top(18);
+    clamp.set_margin_bottom(18);
+    clamp.set_margin_start(18);
+    clamp.set_margin_end(18);
+
+    let scrolled = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .max_content_height(520)
+        .child(&clamp)
+        .build();
+
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&adw::HeaderBar::new());
+    toolbar.set_content(Some(&scrolled));
+    dlg.set_child(Some(&toolbar));
+
+    let rebuild_clear = rebuild_slot.clone();
+    dlg.connect_closed(move |_| {
+        *rebuild_clear.borrow_mut() = None;
+    });
+
+    dlg.present(Some(parent));
 }

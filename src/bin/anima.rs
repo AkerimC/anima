@@ -232,22 +232,42 @@ fn run() -> Result<()> {
 
     match &cli.command {
         Cmd::List { dir } => {
-            let dir = dir.clone().unwrap_or_else(|| {
-                let cfg = anima::config::Config::load(&util::config_path()).unwrap_or_default();
-                cfg.wallpapers_dir()
-            });
-            let mut found = wallpaper::scan(&dir);
-            if found.is_empty() && Path::new("examples/wallpapers").is_dir() {
-                found = wallpaper::scan(Path::new("examples/wallpapers"));
-            }
-            if found.is_empty() {
-                println!("no wallpapers in {}", dir.display());
+            if let Some(dir) = dir {
+                let found = wallpaper::scan(dir);
+                if found.is_empty() {
+                    println!("no wallpapers in {}", dir.display());
+                } else {
+                    for (name, path) in found {
+                        let kind = Wallpaper::resolve(&path)
+                            .map(|w| w.kind.as_str())
+                            .unwrap_or("?");
+                        println!("{name:<24} [{kind:<6}] {}", path.display());
+                    }
+                }
             } else {
-                for (name, path) in found {
-                    let kind = Wallpaper::resolve(&path)
-                        .map(|w| w.kind.as_str())
-                        .unwrap_or("?");
-                    println!("{name:<24} [{kind:<6}] {}", path.display());
+                let cfg = anima::config::Config::load(&util::config_path()).unwrap_or_default();
+                let dirs = cfg.scan_dirs();
+                let items = wallpaper::collect_from_dirs(&dirs);
+                if items.is_empty() {
+                    let joined = dirs
+                        .iter()
+                        .map(|d| d.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    println!("no wallpapers in {joined}");
+                } else {
+                    for wp in items {
+                        let label = if wp.title.is_empty() {
+                            wp.entry
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("?")
+                                .to_string()
+                        } else {
+                            wp.title.clone()
+                        };
+                        println!("{label:<28} [{:<6}] {}", wp.kind.as_str(), wp.entry.display());
+                    }
                 }
             }
             return Ok(());
@@ -833,18 +853,7 @@ fn launch_gui() -> Result<()> {
 
 fn run_tui(socket: &Path) -> Result<()> {
     let cfg = anima::config::Config::load(&util::config_path()).unwrap_or_default();
-    let mut items: Vec<Wallpaper> = Vec::new();
-    for path in wallpaper::scan(&cfg.wallpapers_dir()).into_values() {
-        if let Ok(w) = Wallpaper::resolve(&path) {
-            items.push(w);
-        }
-    }
-    for path in wallpaper::scan(Path::new("examples/wallpapers")).into_values() {
-        if let Ok(w) = Wallpaper::resolve(&path) {
-            items.push(w);
-        }
-    }
-    items.extend(wallpaper::scan_workshop());
+    let items = wallpaper::collect_from_dirs(&cfg.scan_dirs());
 
     println!("==============================================================");
     println!("  ANIMA + WALLPAPER ENGINE — INTERACTIVE CONTROL CENTER");
@@ -887,7 +896,7 @@ fn run_tui(socket: &Path) -> Result<()> {
             if let Some(wp) = items.get(idx) {
                 let req = Request::Set {
                     monitor: None,
-                    path: wp.root.display().to_string(),
+                    path: wp.set_target_path().display().to_string(),
                 };
                 match ipc::request(socket, &req) {
                     Ok(r) => println!("{}", r.message),

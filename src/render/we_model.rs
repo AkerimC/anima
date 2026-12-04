@@ -23,6 +23,7 @@ use super::gl::bytemuck_cast;
 pub struct MeshVertex {
     pub pos: [f32; 2],
     pub uv: [f32; 2],
+    pub alpha: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -33,7 +34,7 @@ pub struct RawVertex {
     pub bone_weights: [f32; 4],
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct BonePose {
     pub tx: f32,
     pub ty: f32,
@@ -42,16 +43,52 @@ pub struct BonePose {
     pub sy: f32,
 }
 
+impl Default for BonePose {
+    fn default() -> Self {
+        Self {
+            tx: 0.0,
+            ty: 0.0,
+            rz: 0.0,
+            sx: 1.0,
+            sy: 1.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MdlsBone {
     pub parent: i32,
-    /// Bone name, as used by scene objects' `attachment` field.
     pub name: String,
-    /// Offset from the bone to the attachment point, as stored in the
-    /// `MDAT` block.  Identity when the scene does not attach anything.
-    pub attachment: [f32; 6],
     pub rest_local: BonePose,
     pub inv_rest_world: [f32; 6],
+}
+
+/// Named attachment point from the `MDAT` block, bound to a skeleton bone
+/// with a local 2D transform offset.
+#[derive(Debug, Clone)]
+pub struct MdlAttachment {
+    pub name: String,
+    pub bone_idx: usize,
+    pub offset: [f32; 6],
+}
+
+/// Draw range inside the model's index buffer belonging to one puppet part.
+#[derive(Debug, Clone, Copy)]
+pub struct MdlSubmesh {
+    pub bone_id: u32,
+    pub flags: u32,
+    pub first_index: usize,
+    pub index_count: usize,
+}
+
+/// Puppet submesh clipping mask entry binding source mask geometry to a target submesh.
+#[derive(Debug, Clone)]
+pub struct MdlClipping {
+    pub id: u32,
+    pub mask_path: String,
+    pub invert: bool,
+    pub target_submesh: usize,
+    pub src_submeshes: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +115,7 @@ pub struct MdlaAnim {
     pub fps: f32,
     pub frame_count: usize,
     pub tracks: Vec<Vec<BonePose>>,
+    pub alpha_tracks: Vec<Vec<f32>>,
     pub bone_animated: Vec<bool>,
 }
 
@@ -101,8 +139,11 @@ pub struct ParsedMdl {
     pub vertices: Vec<MeshVertex>,
     pub raw_vertices: Vec<RawVertex>,
     pub bones: Vec<MdlsBone>,
+    pub attachments: Vec<MdlAttachment>,
     pub base_pose: Vec<BonePose>,
     pub anims: Vec<MdlaAnim>,
+    pub submeshes: Vec<MdlSubmesh>,
+    pub clippings: Vec<MdlClipping>,
     pub indices: Vec<u16>,
     pub bounds_min: [f32; 2],
     pub bounds_max: [f32; 2],
@@ -120,12 +161,22 @@ impl ParsedMdl {
         self.bones.iter().position(|b| b.name == name)
     }
 
+    /// Resolve a scene `attachment` name to `(bone_idx, local_offset)`,
+    /// checking explicit `MDAT` entries first and falling back to bone names.
+    fn resolve_attachment(&self, name: &str) -> Option<(usize, [f32; 6])> {
+        if let Some(att) = self.attachments.iter().find(|a| a.name == name) {
+            return Some((att.bone_idx, att.offset));
+        }
+        self.bone_index(name)
+            .map(|idx| (idx, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]))
+    }
+
     /// World matrix of an attachment point in the rest pose (model space,
-    /// y-up).  `None` when the model has no bone with that name.
+    /// y-up).  `None` when the model has no matching attachment or bone.
     pub fn attachment_world(&self, name: &str) -> Option<[f32; 6]> {
-        let idx = self.bone_index(name)?;
+        let (idx, offset) = self.resolve_attachment(name)?;
         let world = self.rest_world();
-        Some(mat2d_mul(world[idx], self.bones[idx].attachment))
+        Some(mat2d_mul(world[idx], offset))
     }
 
     /// World matrix of every bone in the rest pose (model space, y-up), so
@@ -153,7 +204,7 @@ impl ParsedMdl {
         layers: &[PuppetAnimLayer],
         name: &str,
     ) -> Option<[f32; 6]> {
-        let idx = self.bone_index(name)?;
+        let (idx, offset) = self.resolve_attachment(name)?;
         let pose = self.evaluate_pose(time, layers);
         let mut world: Vec<[f32; 6]> = Vec::with_capacity(self.bones.len());
         for (i, bone) in self.bones.iter().enumerate() {
@@ -165,7 +216,7 @@ impl ParsedMdl {
             };
             world.push(w);
         }
-        Some(mat2d_mul(world[idx], self.bones[idx].attachment))
+        Some(mat2d_mul(world[idx], offset))
     }
 
     pub fn find_anim(&self, anim_id: Option<u32>) -> Option<&MdlaAnim> {
@@ -239,20 +290,30 @@ impl ParsedMdl {
     /// Bone poses at `time`, starting from the assembled rest pose and applying
     /// non-additive base layers followed by additive overlay layers.
     pub fn evaluate_pose(&self, time: f32, layers: &[PuppetAnimLayer]) -> Vec<BonePose> {
-        // The assembled rest pose: the MDLS reference array when present, otherwise
-        // the first keyframe of the first clip (see `compute_base_pose`).
         let mut pose = self.base_pose.clone();
 
         if layers.is_empty() {
             // Wallpaper Engine scenes normally list `animationlayers`; when they do
             // not, treat the first clip as an implicit layer so puppets still move.
             if let Some(anim) = self.anims.first() {
-                accumulate_anim(&mut pose, anim, time, 1.0);
+                for (b, slot) in pose.iter_mut().enumerate().take(anim.tracks.len()) {
+                    let track = &anim.tracks[b];
+                    let Some(&first) = track.first() else {
+                        continue;
+                    };
+                    let base = self.base_pose.get(b).copied().unwrap_or(first);
+                    if !anim.bone_animated.get(b).copied().unwrap_or(true)
+                        && !poses_differ(first, base)
+                    {
+                        continue;
+                    }
+                    *slot = sample_track(track, anim.fps, anim.frame_count, anim.mode, time);
+                }
             }
             return pose;
         }
 
-        // Pass 1: non-additive base layers lerp toward target pose on their animated bones.
+        // Pass 1: non-additive base layers lerp toward absolute keyframe pose.
         for layer in layers {
             if layer.additive || !layer.visible || layer.blend <= 0.0001 {
                 continue;
@@ -261,34 +322,29 @@ impl ParsedMdl {
                 continue;
             };
             let w = layer.blend.clamp(0.0, 1.0);
-            for b in 0..pose.len().min(anim.tracks.len()) {
-                if !anim.bone_animated.get(b).copied().unwrap_or(true) {
-                    continue;
-                }
+            for (b, slot) in pose.iter_mut().enumerate().take(anim.tracks.len()) {
                 let track = &anim.tracks[b];
                 let Some(&first) = track.first() else {
                     continue;
                 };
-                let kf = sample_track_at_frame(track, layer.frame);
                 let base = self.base_pose.get(b).copied().unwrap_or(first);
-                let target = BonePose {
-                    tx: base.tx + (kf.tx - first.tx),
-                    ty: base.ty + (kf.ty - first.ty),
-                    rz: base.rz + (kf.rz - first.rz),
-                    sx: base.sx + (kf.sx - first.sx),
-                    sy: base.sy + (kf.sy - first.sy),
-                };
-                pose[b] = BonePose {
-                    tx: pose[b].tx + (target.tx - pose[b].tx) * w,
-                    ty: pose[b].ty + (target.ty - pose[b].ty) * w,
-                    rz: pose[b].rz + (target.rz - pose[b].rz) * w,
-                    sx: pose[b].sx + (target.sx - pose[b].sx) * w,
-                    sy: pose[b].sy + (target.sy - pose[b].sy) * w,
+                if !anim.bone_animated.get(b).copied().unwrap_or(true)
+                    && !poses_differ(first, base)
+                {
+                    continue;
+                }
+                let kf = sample_track_at_frame(track, layer.frame);
+                *slot = BonePose {
+                    tx: slot.tx + (kf.tx - slot.tx) * w,
+                    ty: slot.ty + (kf.ty - slot.ty) * w,
+                    rz: slot.rz + (kf.rz - slot.rz) * w,
+                    sx: slot.sx + (kf.sx - slot.sx) * w,
+                    sy: slot.sy + (kf.sy - slot.sy) * w,
                 };
             }
         }
 
-        // Pass 2: additive overlay layers accumulate relative deltas on top of Pass 1.
+        // Pass 2: additive overlay layers add `blend * (kf - base)` on top of Pass 1.
         for layer in layers {
             if !layer.additive || !layer.visible || layer.blend <= 0.0001 {
                 continue;
@@ -296,21 +352,88 @@ impl ParsedMdl {
             let Some(anim) = self.find_anim(layer.anim_id) else {
                 continue;
             };
-            for b in 0..pose.len().min(anim.tracks.len()) {
+            for (b, slot) in pose.iter_mut().enumerate().take(anim.tracks.len()) {
                 let track = &anim.tracks[b];
-                let Some(&first) = track.first() else {
+                if track.is_empty() {
                     continue;
-                };
+                }
+                let base = self.base_pose.get(b).copied().unwrap_or_default();
                 let kf = sample_track_at_frame(track, layer.frame);
-                pose[b].tx += layer.blend * (kf.tx - first.tx);
-                pose[b].ty += layer.blend * (kf.ty - first.ty);
-                pose[b].rz += layer.blend * (kf.rz - first.rz);
-                pose[b].sx += layer.blend * (kf.sx - first.sx);
-                pose[b].sy += layer.blend * (kf.sy - first.sy);
+                slot.tx += layer.blend * (kf.tx - base.tx);
+                slot.ty += layer.blend * (kf.ty - base.ty);
+                slot.rz += layer.blend * (kf.rz - base.rz);
+                slot.sx += layer.blend * (kf.sx - base.sx);
+                slot.sy += layer.blend * (kf.sy - base.sy);
             }
         }
 
         pose
+    }
+
+    /// Per-bone opacity at `time`, evaluated from `MDLA0006` bone alpha tracks.
+    pub fn evaluate_bone_alphas(&self, time: f32, layers: &[PuppetAnimLayer]) -> Vec<f32> {
+        let mut alphas = vec![1.0f32; self.bones.len()];
+
+        if layers.is_empty() {
+            if let Some(anim) = self.anims.first() {
+                for (b, slot) in alphas.iter_mut().enumerate().take(anim.alpha_tracks.len()) {
+                    let track = &anim.alpha_tracks[b];
+                    if !track.is_empty() {
+                        *slot = sample_alpha_track(
+                            track,
+                            anim.fps,
+                            anim.frame_count,
+                            anim.mode,
+                            time,
+                        );
+                    }
+                }
+            }
+            return alphas;
+        }
+
+        for layer in layers {
+            if layer.additive || !layer.visible || layer.blend <= 0.0001 {
+                continue;
+            }
+            let Some(anim) = self.find_anim(layer.anim_id) else {
+                continue;
+            };
+            if anim.alpha_tracks.is_empty() {
+                continue;
+            }
+            let w = layer.blend.clamp(0.0, 1.0);
+            for (b, slot) in alphas.iter_mut().enumerate().take(anim.alpha_tracks.len()) {
+                let track = &anim.alpha_tracks[b];
+                if track.is_empty() || !track.iter().any(|&v| (v - 1.0).abs() > 1e-4) {
+                    continue;
+                }
+                let a = sample_alpha_track_at_frame(track, layer.frame);
+                *slot += (a - *slot) * w;
+            }
+        }
+
+        for layer in layers {
+            if !layer.additive || !layer.visible || layer.blend <= 0.0001 {
+                continue;
+            }
+            let Some(anim) = self.find_anim(layer.anim_id) else {
+                continue;
+            };
+            if anim.alpha_tracks.is_empty() {
+                continue;
+            }
+            for (b, slot) in alphas.iter_mut().enumerate().take(anim.alpha_tracks.len()) {
+                let track = &anim.alpha_tracks[b];
+                if track.is_empty() {
+                    continue;
+                }
+                let a = sample_alpha_track_at_frame(track, layer.frame);
+                *slot = (*slot + layer.blend * (a - 1.0)).clamp(0.0, 1.0);
+            }
+        }
+
+        alphas
     }
 
     pub fn evaluate_vertices(&self, time: f32, layers: &[PuppetAnimLayer]) -> Vec<MeshVertex> {
@@ -318,8 +441,17 @@ impl ParsedMdl {
             return self.vertices.clone();
         }
         let pose = self.evaluate_pose(time, layers);
-        skin_vertices(&self.raw_vertices, &self.bones, &pose)
+        let bone_alphas = self.evaluate_bone_alphas(time, layers);
+        skin_vertices(&self.raw_vertices, &self.bones, &pose, &bone_alphas)
     }
+}
+
+fn pack_mesh_vertices(vertices: &[MeshVertex]) -> Vec<f32> {
+    let mut data = Vec::with_capacity(vertices.len() * 5);
+    for v in vertices {
+        data.extend_from_slice(&[v.pos[0], v.pos[1], v.uv[0], v.uv[1], v.alpha]);
+    }
+    data
 }
 
 pub struct Mesh {
@@ -335,10 +467,7 @@ impl Mesh {
         if mdl.vertices.is_empty() || mdl.indices.is_empty() {
             bail!("empty puppet mesh");
         }
-        let mut data = Vec::with_capacity(mdl.vertices.len() * 4);
-        for v in &mdl.vertices {
-            data.extend_from_slice(&[v.pos[0], v.pos[1], v.uv[0], v.uv[1]]);
-        }
+        let data = pack_mesh_vertices(&mdl.vertices);
         unsafe {
             let vao = gl.create_vertex_array().map_err(|e| anyhow::anyhow!(e))?;
             let vbo = gl.create_buffer().map_err(|e| anyhow::anyhow!(e))?;
@@ -348,9 +477,11 @@ impl Mesh {
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck_cast(&data), glow::DYNAMIC_DRAW);
             gl.enable_vertex_attrib_array(0);
-            gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 16, 0);
+            gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 20, 0);
             gl.enable_vertex_attrib_array(1);
-            gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, 16, 8);
+            gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, 20, 8);
+            gl.enable_vertex_attrib_array(2);
+            gl.vertex_attrib_pointer_f32(2, 1, glow::FLOAT, false, 20, 16);
 
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ibo));
             let index_bytes = std::slice::from_raw_parts(
@@ -372,10 +503,7 @@ impl Mesh {
     }
 
     pub fn update_vertices(&self, gl: &glow::Context, vertices: &[MeshVertex]) {
-        let mut data = Vec::with_capacity(vertices.len() * 4);
-        for v in vertices {
-            data.extend_from_slice(&[v.pos[0], v.pos[1], v.uv[0], v.uv[1]]);
-        }
+        let data = pack_mesh_vertices(vertices);
         unsafe {
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
             gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytemuck_cast(&data));
@@ -502,22 +630,33 @@ pub fn parse_mdl(bytes: &[u8]) -> Option<ParsedMdl> {
     }
 
     let search_after = indices_start + index_bytes;
-    let (bones, reference_pose) = parse_mdls(bytes, search_after).unwrap_or_default();
+    let mdls_off = bytes
+        .get(search_after..)
+        .and_then(|s| s.windows(8).position(|w| w.starts_with(b"MDLS000")))
+        .map(|p| search_after + p);
+    let (submeshes, clippings) = if let Some(mend) = mdls_off {
+        parse_submeshes_and_clippings(bytes, search_after, mend, indices.len())
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let (bones, reference_pose, attachments) =
+        parse_mdls(bytes, search_after).unwrap_or_default();
     let anims = if !bones.is_empty() {
         parse_mdla(bytes, search_after, bones.len()).unwrap_or_default()
     } else {
         Vec::new()
     };
-    let base_pose = compute_base_pose(&bones, reference_pose.as_deref(), &anims);
+    let base_pose = compute_base_pose(&bones, reference_pose.as_deref());
 
     let vertices = if !bones.is_empty() {
-        skin_vertices(&raw_vertices, &bones, &base_pose)
+        skin_vertices(&raw_vertices, &bones, &base_pose, &[])
     } else {
         raw_vertices
             .iter()
             .map(|rv| MeshVertex {
                 pos: rv.pos,
                 uv: rv.uv,
+                alpha: 1.0,
             })
             .collect()
     };
@@ -542,8 +681,11 @@ pub fn parse_mdl(bytes: &[u8]) -> Option<ParsedMdl> {
         vertices,
         raw_vertices,
         bones,
+        attachments,
         base_pose,
         anims,
+        submeshes,
+        clippings,
         indices,
         bounds_min,
         bounds_max,
@@ -569,8 +711,8 @@ fn read_skin_attrs(bytes: &[u8], off: usize) -> ([u32; 4], [f32; 4]) {
 
 fn mat2d_from_pose(p: BonePose) -> [f32; 6] {
     let (s, c) = p.rz.sin_cos();
-    let sx = if p.sx.is_finite() && p.sx.abs() > 1e-5 { p.sx } else { 1.0 };
-    let sy = if p.sy.is_finite() && p.sy.abs() > 1e-5 { p.sy } else { 1.0 };
+    let sx = if p.sx.is_finite() { p.sx } else { 1.0 };
+    let sy = if p.sy.is_finite() { p.sy } else { 1.0 };
     [c * sx, s * sx, -s * sy, c * sy, p.tx, p.ty]
 }
 
@@ -605,7 +747,126 @@ fn mat2d_inv(m: [f32; 6]) -> [f32; 6] {
     ]
 }
 
-fn parse_mdls(bytes: &[u8], from: usize) -> Option<(Vec<MdlsBone>, Option<Vec<BonePose>>)> {
+/// Parse optional submesh ranges and clipping-mask records between the index
+/// buffer end and `MDLS`.
+fn parse_submeshes_and_clippings(
+    bytes: &[u8],
+    from: usize,
+    end: usize,
+    total_indices: usize,
+) -> (Vec<MdlSubmesh>, Vec<MdlClipping>) {
+    let end = end.min(bytes.len());
+    let mut pos = from;
+    if pos >= end {
+        return (Vec::new(), Vec::new());
+    }
+
+    let has_alt = bytes[pos];
+    pos += 1;
+    if has_alt != 0 {
+        if pos + 8 > end {
+            return (Vec::new(), Vec::new());
+        }
+        let alt_bytes = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        pos += 8;
+        if pos.checked_add(alt_bytes).is_none_or(|p| p > end) {
+            return (Vec::new(), Vec::new());
+        }
+        pos += alt_bytes;
+    }
+
+    if pos >= end {
+        return (Vec::new(), Vec::new());
+    }
+    let has_sub = bytes[pos];
+    pos += 1;
+    let mut submeshes = Vec::new();
+    if has_sub != 0 {
+        if pos + 4 > end {
+            return (Vec::new(), Vec::new());
+        }
+        let sub_bytes = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if sub_bytes % 16 != 0 || pos.checked_add(sub_bytes).is_none_or(|p| p > end) {
+            return (Vec::new(), Vec::new());
+        }
+        let sub_count = sub_bytes / 16;
+        submeshes.reserve(sub_count);
+        for _ in 0..sub_count {
+            let rec = &bytes[pos..pos + 16];
+            pos += 16;
+            let bone_id = u32::from_le_bytes(rec[0..4].try_into().unwrap());
+            let flags = u32::from_le_bytes(rec[4..8].try_into().unwrap());
+            let first_index = u32::from_le_bytes(rec[8..12].try_into().unwrap()) as usize;
+            let index_count = u32::from_le_bytes(rec[12..16].try_into().unwrap()) as usize;
+            if first_index.saturating_add(index_count) > total_indices {
+                return (Vec::new(), Vec::new());
+            }
+            submeshes.push(MdlSubmesh {
+                bone_id,
+                flags,
+                first_index,
+                index_count,
+            });
+        }
+    }
+
+    if pos + 4 > end {
+        return (submeshes, Vec::new());
+    }
+    let clip_count = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+    pos += 4;
+    if clip_count > 256 || submeshes.is_empty() {
+        return (submeshes, Vec::new());
+    }
+    let mut clippings = Vec::with_capacity(clip_count);
+    for _ in 0..clip_count {
+        if pos + 8 > end {
+            return (submeshes, Vec::new());
+        }
+        let id = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+        pos += 8;
+        let Some(z) = bytes[pos..end].iter().position(|&b| b == 0) else {
+            return (submeshes, Vec::new());
+        };
+        let mask_path = String::from_utf8_lossy(&bytes[pos..pos + z]).into_owned();
+        pos += z + 1;
+        if pos + 16 > end {
+            return (submeshes, Vec::new());
+        }
+        let invert = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) != 0;
+        let target_submesh = u32::from_le_bytes(bytes[pos + 8..pos + 12].try_into().unwrap()) as usize;
+        let num_src = u32::from_le_bytes(bytes[pos + 12..pos + 16].try_into().unwrap()) as usize;
+        pos += 16;
+        if num_src > 512 || pos.checked_add(num_src * 4).is_none_or(|p| p > end) {
+            return (submeshes, Vec::new());
+        }
+        let mut src_submeshes = Vec::with_capacity(num_src);
+        for _ in 0..num_src {
+            let src = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            if src < submeshes.len() {
+                src_submeshes.push(src);
+            }
+        }
+        if target_submesh < submeshes.len() && !src_submeshes.is_empty() {
+            clippings.push(MdlClipping {
+                id,
+                mask_path,
+                invert,
+                target_submesh,
+                src_submeshes,
+            });
+        }
+    }
+
+    (submeshes, clippings)
+}
+
+fn parse_mdls(
+    bytes: &[u8],
+    from: usize,
+) -> Option<(Vec<MdlsBone>, Option<Vec<BonePose>>, Vec<MdlAttachment>)> {
     let mdls_off = bytes.get(from..)?.windows(8).position(|w| w.starts_with(b"MDLS000"))? + from;
     let mut pos = mdls_off + 9;
     let section_end = u32::from_le_bytes(bytes.get(pos..pos + 4)?.try_into().ok()?) as usize;
@@ -647,7 +908,6 @@ fn parse_mdls(bytes: &[u8], from: usize) -> Option<(Vec<MdlsBone>, Option<Vec<Bo
         bones.push(MdlsBone {
             parent,
             name,
-            attachment: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             rest_local,
             inv_rest_world: mat2d_inv(w_m),
         });
@@ -656,10 +916,10 @@ fn parse_mdls(bytes: &[u8], from: usize) -> Option<(Vec<MdlsBone>, Option<Vec<Bo
     // Some skeletons store a second matrix array after the bone records: the
     // assembled reference pose.  It is the pose the artist intended the mesh to
     // be seen in (the per-bone bind matrices are often an exploded texture-sheet
-    // layout).  Animation tracks are expressed relative to it.
-    parse_mdat(bytes, section_end, &mut bones);
+    // layout).
+    let attachments = parse_mdat(bytes, section_end, bones.len());
     let reference = parse_reference_pose(bytes, pos, section_end, mdls_off, nbones);
-    Some((bones, reference))
+    Some((bones, reference, attachments))
 }
 
 /// Read the attachment table that follows the bone records.
@@ -667,22 +927,23 @@ fn parse_mdls(bytes: &[u8], from: usize) -> Option<(Vec<MdlsBone>, Option<Vec<Bo
 /// `MDAT0001\0`, a `u32` end offset, a `u16` entry count, then per entry a
 /// `u16` bone index, a NUL-terminated name and a 4x4 matrix whose translation
 /// is the attachment point relative to the bone.
-fn parse_mdat(bytes: &[u8], from: usize, bones: &mut [MdlsBone]) {
+fn parse_mdat(bytes: &[u8], from: usize, bone_count: usize) -> Vec<MdlAttachment> {
     let Some(off) = bytes
         .get(from..)
         .and_then(|s| s.windows(8).position(|w| w == b"MDAT0001"))
         .map(|p| p + from)
     else {
-        return;
+        return Vec::new();
     };
     let mut pos = off + 9;
     let Some(header) = bytes.get(pos..pos + 6) else {
-        return;
+        return Vec::new();
     };
     let end = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
     let count = u16::from_le_bytes([header[4], header[5]]) as usize;
     let limit = end.min(bytes.len());
     pos += 6;
+    let mut attachments = Vec::with_capacity(count.min(256));
     for _ in 0..count {
         let Some(idx_bytes) = bytes.get(pos..pos + 2) else { break };
         let idx = u16::from_le_bytes([idx_bytes[0], idx_bytes[1]]) as usize;
@@ -698,13 +959,15 @@ fn parse_mdat(bytes: &[u8], from: usize, bones: &mut [MdlsBone]) {
             mat[k] = f32::from_le_bytes(m[k * 4..k * 4 + 4].try_into().unwrap());
         }
         pos += 64;
-        if let Some(bone) = bones.get_mut(idx) {
-            if !name.is_empty() {
-                bone.name = name;
-            }
-            bone.attachment = [mat[0], mat[1], mat[4], mat[5], mat[12], mat[13]];
+        if idx < bone_count && !name.is_empty() {
+            attachments.push(MdlAttachment {
+                name,
+                bone_idx: idx,
+                offset: [mat[0], mat[1], mat[4], mat[5], mat[12], mat[13]],
+            });
         }
     }
+    attachments
 }
 
 fn pose_from_matrix(m: &[f32; 16]) -> BonePose {
@@ -767,8 +1030,47 @@ fn parse_reference_pose(
     None
 }
 
+/// Attempt to parse `abones` per-bone scalar alpha tracks stored after
+/// transform tracks in `MDLA0006`. Returns `None` without advancing the caller's
+/// cursor when absent or malformed.
+fn try_parse_mdla6_alpha_tracks(
+    bytes: &[u8],
+    pos: usize,
+    abones: usize,
+) -> Option<(Vec<Vec<f32>>, usize)> {
+    let hdr = bytes.get(pos..pos + 5)?;
+    let unk0 = u32::from_le_bytes(hdr[0..4].try_into().ok()?);
+    if unk0 != 0 || hdr[4] != 1 {
+        return None;
+    }
+    let mut cur = pos + 5;
+    let mut alpha_tracks = Vec::with_capacity(abones);
+    for _ in 0..abones {
+        let thdr = bytes.get(cur..cur + 8)?;
+        let bbytes = u32::from_le_bytes(thdr[4..8].try_into().ok()?) as usize;
+        cur += 8;
+        if bbytes == 0 || bbytes % 4 != 0 || bbytes > 400_004 || cur + bbytes > bytes.len() {
+            return None;
+        }
+        let nframes = bbytes / 4;
+        let mut vals = Vec::with_capacity(nframes);
+        for f in 0..nframes {
+            let foff = cur + f * 4;
+            let v = f32::from_le_bytes(bytes[foff..foff + 4].try_into().ok()?);
+            if !v.is_finite() {
+                return None;
+            }
+            vals.push(v);
+        }
+        cur += bbytes;
+        alpha_tracks.push(vals);
+    }
+    Some((alpha_tracks, cur))
+}
+
 fn parse_mdla(bytes: &[u8], from: usize, expected_bones: usize) -> Option<Vec<MdlaAnim>> {
     let mdla_off = bytes.get(from..)?.windows(8).position(|w| w.starts_with(b"MDLA000"))? + from;
+    let is_mdla6 = bytes.get(mdla_off..mdla_off + 8) == Some(b"MDLA0006");
     let mut p = mdla_off + 17;
     let mut anims = Vec::new();
 
@@ -858,19 +1160,23 @@ fn parse_mdla(bytes: &[u8], from: usize, expected_bones: usize) -> Option<Vec<Md
         if !ok {
             break;
         }
+        let alpha_tracks = if is_mdla6 {
+            if let Some((atracks, next_pos)) = try_parse_mdla6_alpha_tracks(bytes, pos, abones) {
+                pos = next_pos;
+                atracks
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         let bone_animated = tracks
             .iter()
             .map(|track| {
                 let Some(&f0) = track.first() else {
                     return false;
                 };
-                track.iter().skip(1).any(|f| {
-                    (f.tx - f0.tx).abs() > 1e-5
-                        || (f.ty - f0.ty).abs() > 1e-5
-                        || (f.rz - f0.rz).abs() > 1e-5
-                        || (f.sx - f0.sx).abs() > 1e-5
-                        || (f.sy - f0.sy).abs() > 1e-5
-                })
+                track.iter().skip(1).any(|&f| poses_differ_eps(f, f0, 1e-5))
             })
             .collect();
         anims.push(MdlaAnim {
@@ -879,6 +1185,7 @@ fn parse_mdla(bytes: &[u8], from: usize, expected_bones: usize) -> Option<Vec<Md
             fps,
             frame_count,
             tracks,
+            alpha_tracks,
             bone_animated,
         });
         p = pos;
@@ -886,57 +1193,51 @@ fn parse_mdla(bytes: &[u8], from: usize, expected_bones: usize) -> Option<Vec<Md
     Some(anims)
 }
 
-fn compute_base_pose(
-    bones: &[MdlsBone],
-    reference: Option<&[BonePose]>,
-    anims: &[MdlaAnim],
-) -> Vec<BonePose> {
-    let first_track = |b: usize| {
-        anims
-            .iter()
-            .find_map(|a| a.tracks.get(b).and_then(|t| t.first()).copied())
-    };
-    let mut base: Vec<BonePose> = bones.iter().map(|b| b.rest_local).collect();
-    // Prefer the skeleton's assembled reference pose.  When it is absent, the
-    // first keyframe of the first clip is the pose the scene starts from (the
-    // per-bone bind matrices can be an exploded modelling layout).
-    for b in 0..bones.len() {
-        if let Some(pose) = reference.and_then(|r| r.get(b)) {
-            base[b] = *pose;
-        } else if let Some(pose) = first_track(b) {
-            base[b] = pose;
-        }
-    }
-    base
+fn poses_differ_eps(a: BonePose, b: BonePose, eps: f32) -> bool {
+    (a.tx - b.tx).abs() > eps
+        || (a.ty - b.ty).abs() > eps
+        || (a.rz - b.rz).abs() > eps
+        || (a.sx - b.sx).abs() > eps
+        || (a.sy - b.sy).abs() > eps
 }
 
-/// Adds one clip's motion, relative to its own first keyframe, on top of `pose`.
-///
-/// Wallpaper Engine clips are relative motion tracks: the neutral pose comes
-/// from the skeleton (reference array or clip frame 0), and each animation
-/// layer contributes `blend * (sample(t) - keyframe0)`.
-fn accumulate_anim(pose: &mut [BonePose], anim: &MdlaAnim, time: f32, blend: f32) {
-    for b in 0..pose.len().min(anim.tracks.len()) {
-        let track = &anim.tracks[b];
-        let Some(&first) = track.first() else {
-            continue;
-        };
-        let kf = sample_track(track, anim.fps, anim.frame_count, anim.mode, time);
-        pose[b].tx += blend * (kf.tx - first.tx);
-        pose[b].ty += blend * (kf.ty - first.ty);
-        pose[b].rz += blend * (kf.rz - first.rz);
-        pose[b].sx += blend * (kf.sx - first.sx);
-        pose[b].sy += blend * (kf.sy - first.sy);
+fn poses_differ(a: BonePose, b: BonePose) -> bool {
+    poses_differ_eps(a, b, 1e-4)
+}
+
+fn compute_base_pose(bones: &[MdlsBone], reference: Option<&[BonePose]>) -> Vec<BonePose> {
+    (0..bones.len())
+        .map(|b| reference.and_then(|r| r.get(b)).copied().unwrap_or(bones[b].rest_local))
+        .collect()
+}
+
+fn anim_frame_at_time(
+    track_len: usize,
+    fps: f32,
+    frame_count: usize,
+    mode: AnimMode,
+    time: f32,
+) -> Option<f32> {
+    if track_len <= 1 || frame_count <= 1 {
+        return None;
     }
+    let max_idx = (track_len - 1) as f32;
+    let raw_f = (time.max(0.0) * fps).max(0.0);
+    let f = match mode {
+        AnimMode::Loop => raw_f.rem_euclid(max_idx.max(1.0)),
+        AnimMode::Mirror => {
+            let period = 2.0 * max_idx.max(1.0);
+            let m = raw_f.rem_euclid(period);
+            if m <= max_idx { m } else { period - m }
+        }
+        AnimMode::Single => raw_f.min(max_idx),
+    };
+    Some(f)
 }
 
 fn sample_track_at_frame(track: &[BonePose], frame: f32) -> BonePose {
     if track.is_empty() {
-        return BonePose {
-            sx: 1.0,
-            sy: 1.0,
-            ..Default::default()
-        };
+        return BonePose::default();
     }
     if track.len() == 1 {
         return track[0];
@@ -964,35 +1265,46 @@ fn sample_track(
     mode: AnimMode,
     time: f32,
 ) -> BonePose {
-    if track.is_empty() {
-        return BonePose {
-            sx: 1.0,
-            sy: 1.0,
-            ..Default::default()
-        };
-    }
-    if track.len() == 1 || frame_count <= 1 {
-        return track[0];
-    }
-    let max_idx = (track.len() - 1) as f32;
-    let raw_f = (time.max(0.0) * fps).max(0.0);
-    let f = match mode {
-        AnimMode::Loop => raw_f.rem_euclid(max_idx.max(1.0)),
-        AnimMode::Mirror => {
-            let period = 2.0 * max_idx.max(1.0);
-            let m = raw_f.rem_euclid(period);
-            if m <= max_idx {
-                m
-            } else {
-                period - m
-            }
-        }
-        AnimMode::Single => raw_f.min(max_idx),
+    let Some(f) = anim_frame_at_time(track.len(), fps, frame_count, mode, time) else {
+        return track.first().copied().unwrap_or_default();
     };
     sample_track_at_frame(track, f)
 }
 
-fn skin_vertices(raw: &[RawVertex], bones: &[MdlsBone], poses: &[BonePose]) -> Vec<MeshVertex> {
+fn sample_alpha_track_at_frame(track: &[f32], frame: f32) -> f32 {
+    if track.is_empty() {
+        return 1.0;
+    }
+    if track.len() == 1 {
+        return track[0];
+    }
+    let max_idx = (track.len() - 1) as f32;
+    let f = frame.clamp(0.0, max_idx);
+    let i0 = (f.floor() as usize).min(track.len() - 1);
+    let i1 = (i0 + 1).min(track.len() - 1);
+    let frac = f - (i0 as f32);
+    track[i0] + (track[i1] - track[i0]) * frac
+}
+
+fn sample_alpha_track(
+    track: &[f32],
+    fps: f32,
+    frame_count: usize,
+    mode: AnimMode,
+    time: f32,
+) -> f32 {
+    let Some(f) = anim_frame_at_time(track.len(), fps, frame_count, mode, time) else {
+        return track.first().copied().unwrap_or(1.0);
+    };
+    sample_alpha_track_at_frame(track, f)
+}
+
+fn skin_vertices(
+    raw: &[RawVertex],
+    bones: &[MdlsBone],
+    poses: &[BonePose],
+    bone_alphas: &[f32],
+) -> Vec<MeshVertex> {
     let nbones = bones.len();
     let mut pose_world = vec![[1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0]; nbones];
     let mut skin_mats = vec![[1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0]; nbones];
@@ -1013,6 +1325,7 @@ fn skin_vertices(raw: &[RawVertex], bones: &[MdlsBone], poses: &[BonePose]) -> V
         let [px, py] = rv.pos;
         let mut sx = 0.0f32;
         let mut sy = 0.0f32;
+        let mut alpha_sum = 0.0f32;
         let mut wsum = 0.0f32;
         for k in 0..4 {
             let w = rv.bone_weights[k];
@@ -1021,6 +1334,7 @@ fn skin_vertices(raw: &[RawVertex], bones: &[MdlsBone], poses: &[BonePose]) -> V
                 let m = skin_mats[bi];
                 sx += w * (m[0] * px + m[2] * py + m[4]);
                 sy += w * (m[1] * px + m[3] * py + m[5]);
+                alpha_sum += w * bone_alphas.get(bi).copied().unwrap_or(1.0);
                 wsum += w;
             }
         }
@@ -1032,7 +1346,18 @@ fn skin_vertices(raw: &[RawVertex], bones: &[MdlsBone], poses: &[BonePose]) -> V
         } else {
             [px, py]
         };
-        out.push(MeshVertex { pos, uv: rv.uv });
+        let alpha = if wsum > 1e-5 {
+            (alpha_sum / wsum).clamp(0.0, 1.0)
+        } else if !bone_alphas.is_empty() {
+            bone_alphas[0].clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        out.push(MeshVertex {
+            pos,
+            uv: rv.uv,
+            alpha,
+        });
     }
     out
 }
@@ -1052,24 +1377,22 @@ mod tests {
     }
 
     fn test_mdl() -> ParsedMdl {
-        // 2 bones.
-        // Clip 1 (id 1): bone 0 moves 0 -> 10, bone 1 stays at 0 (not animated).
-        // Clip 2 (id 2): bone 0 moves 0 -> 20, bone 1 stays at 0 (override clip).
-        // Clip 3 (id 3): bone 0 moves 0 -> 2, bone 1 moves 0 -> 5 (additive clip).
+        // 2 bones resting at (100, 0) and (50, 0).
+        // Clip 1 (id 1): bone 0 moves 100 -> 110, bone 1 stays at 50 (not animated).
+        // Clip 2 (id 2): bone 0 moves 100 -> 120, bone 1 stays at 50 (override clip).
+        // Clip 3 (id 3): bone 0 moves 100 -> 102, bone 1 moves 50 -> 55 (additive clip).
         let bones = vec![
             MdlsBone {
                 parent: -1,
                 name: "b0".into(),
-                attachment: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-                rest_local: bone(0.0, 0.0),
-                inv_rest_world: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                rest_local: bone(100.0, 0.0),
+                inv_rest_world: [1.0, 0.0, 0.0, 1.0, -100.0, 0.0],
             },
             MdlsBone {
                 parent: -1,
                 name: "b1".into(),
-                attachment: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-                rest_local: bone(0.0, 0.0),
-                inv_rest_world: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                rest_local: bone(50.0, 0.0),
+                inv_rest_world: [1.0, 0.0, 0.0, 1.0, -50.0, 0.0],
             },
         ];
         let base_pose = vec![bone(100.0, 0.0), bone(50.0, 0.0)];
@@ -1079,7 +1402,11 @@ mod tests {
                 mode: AnimMode::Loop,
                 fps: 10.0,
                 frame_count: 11,
-                tracks: vec![vec![bone(0.0, 0.0), bone(10.0, 0.0)], vec![bone(0.0, 0.0), bone(0.0, 0.0)]],
+                tracks: vec![
+                    vec![bone(100.0, 0.0), bone(110.0, 0.0)],
+                    vec![bone(50.0, 0.0), bone(50.0, 0.0)],
+                ],
+                alpha_tracks: Vec::new(),
                 bone_animated: vec![true, false],
             },
             MdlaAnim {
@@ -1087,7 +1414,11 @@ mod tests {
                 mode: AnimMode::Single,
                 fps: 10.0,
                 frame_count: 11,
-                tracks: vec![vec![bone(0.0, 0.0), bone(20.0, 0.0)], vec![bone(0.0, 0.0), bone(0.0, 0.0)]],
+                tracks: vec![
+                    vec![bone(100.0, 0.0), bone(120.0, 0.0)],
+                    vec![bone(50.0, 0.0), bone(50.0, 0.0)],
+                ],
+                alpha_tracks: Vec::new(),
                 bone_animated: vec![true, false],
             },
             MdlaAnim {
@@ -1095,7 +1426,11 @@ mod tests {
                 mode: AnimMode::Mirror,
                 fps: 10.0,
                 frame_count: 11,
-                tracks: vec![vec![bone(0.0, 0.0), bone(2.0, 0.0)], vec![bone(0.0, 0.0), bone(5.0, 0.0)]],
+                tracks: vec![
+                    vec![bone(100.0, 0.0), bone(102.0, 0.0)],
+                    vec![bone(50.0, 0.0), bone(55.0, 0.0)],
+                ],
+                alpha_tracks: Vec::new(),
                 bone_animated: vec![true, true],
             },
         ];
@@ -1103,8 +1438,11 @@ mod tests {
             vertices: Vec::new(),
             raw_vertices: Vec::new(),
             bones,
+            attachments: Vec::new(),
             base_pose,
             anims,
+            submeshes: Vec::new(),
+            clippings: Vec::new(),
             indices: Vec::new(),
             bounds_min: [0.0; 2],
             bounds_max: [0.0; 2],
@@ -1220,5 +1558,226 @@ mod tests {
         // Mirror at rate 1.0: 0 + 12 mod 20 = 12 -> 20 - 12 = 8.0 in reverse.
         assert!((layers[2].frame - 8.0).abs() < 1e-4);
         assert!(layers[2].mirror_reverse);
+    }
+
+    #[test]
+    fn multiple_mdat_attachments_on_same_bone_are_preserved() {
+        let mut mdl = test_mdl();
+        mdl.attachments = vec![
+            MdlAttachment {
+                name: "左".into(),
+                bone_idx: 1,
+                offset: [1.0, 0.0, 0.0, 1.0, -849.0, 1302.0],
+            },
+            MdlAttachment {
+                name: "右".into(),
+                bone_idx: 1,
+                offset: [1.0, 0.0, 0.0, 1.0, 956.0, 1315.0],
+            },
+        ];
+        let left = mdl.attachment_world("左").expect("left attachment");
+        let right = mdl.attachment_world("右").expect("right attachment");
+        assert!((left[4] - (50.0 - 849.0)).abs() < 1e-4);
+        assert!((left[5] - 1302.0).abs() < 1e-4);
+        assert!((right[4] - (50.0 + 956.0)).abs() < 1e-4);
+        assert!((right[5] - 1315.0).abs() < 1e-4);
+
+        let anim_layer = PuppetAnimLayer {
+            scene_idx: 0,
+            id: None,
+            name: "move_b1".into(),
+            anim_id: Some(3),
+            visible: true,
+            rate: 1.0,
+            blend: 1.0,
+            additive: false,
+            playing: true,
+            frame: 1.0, // b1 at 55.0
+            mirror_reverse: false,
+        };
+        let anim_left = mdl
+            .animated_attachment_world(0.0, &[anim_layer], "左")
+            .expect("animated left attachment");
+        assert!((anim_left[4] - (55.0 - 849.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn additive_intro_clip_does_not_shift_base_pose_or_overshoot() {
+        let mut mdl = test_mdl();
+        // Additive intro starts 500px below rest (100 -> -400 at frame 0) and ends at rest (100).
+        mdl.anims[0] = MdlaAnim {
+            id: 404,
+            mode: AnimMode::Single,
+            fps: 10.0,
+            frame_count: 2,
+            tracks: vec![
+                vec![bone(100.0, -500.0), bone(100.0, 0.0)],
+                vec![bone(50.0, 0.0), bone(50.0, 0.0)],
+            ],
+            alpha_tracks: Vec::new(),
+            bone_animated: vec![true, false],
+        };
+        mdl.base_pose = compute_base_pose(&mdl.bones, None);
+        assert!((mdl.base_pose[0].ty - 0.0).abs() < 1e-4);
+
+        let mut layer = PuppetAnimLayer {
+            scene_idx: 0,
+            id: None,
+            name: "intro".into(),
+            anim_id: Some(404),
+            visible: true,
+            rate: 1.0,
+            blend: 1.0,
+            additive: true,
+            playing: true,
+            frame: 0.0,
+            mirror_reverse: false,
+        };
+        let p0 = mdl.evaluate_pose(0.0, &[layer.clone()]);
+        assert!((p0[0].ty - (-500.0)).abs() < 1e-4, "frame 0 ty = {}", p0[0].ty);
+        layer.frame = 1.0;
+        let p1 = mdl.evaluate_pose(0.0, &[layer]);
+        assert!((p1[0].ty - 0.0).abs() < 1e-4, "final frame should rest at 0, got {}", p1[0].ty);
+    }
+
+    #[test]
+    fn exploded_sheet_static_offset_assembles_under_non_additive_layer() {
+        let mut mdl = test_mdl();
+        // Layer 1 has bone 1 static at 200 (different from rest 50) -> must assemble it.
+        // Layer 2 has bone 1 static at rest 50 -> must not overwrite Layer 1.
+        mdl.anims[0].tracks[1] = vec![bone(200.0, 0.0), bone(200.0, 0.0)];
+        mdl.anims[0].bone_animated[1] = false;
+        let layers = vec![
+            PuppetAnimLayer {
+                scene_idx: 0,
+                id: None,
+                name: "assemble".into(),
+                anim_id: Some(1),
+                visible: true,
+                rate: 1.0,
+                blend: 1.0,
+                additive: false,
+                playing: true,
+                frame: 0.0,
+                mirror_reverse: false,
+            },
+            PuppetAnimLayer {
+                scene_idx: 1,
+                id: None,
+                name: "other".into(),
+                anim_id: Some(2),
+                visible: true,
+                rate: 1.0,
+                blend: 1.0,
+                additive: false,
+                playing: true,
+                frame: 0.0,
+                mirror_reverse: false,
+            },
+        ];
+        let pose = mdl.evaluate_pose(0.0, &layers);
+        assert!((pose[1].tx - 200.0).abs() < 1e-4, "bone 1 = {}", pose[1].tx);
+    }
+
+    #[test]
+    fn zero_scale_bone_stays_collapsed_and_bone_alpha_skins_vertices() {
+        let m = mat2d_from_pose(BonePose {
+            tx: 10.0,
+            ty: 20.0,
+            rz: 0.0,
+            sx: 0.0,
+            sy: 0.0,
+        });
+        assert!(m[0].abs() < 1e-6 && m[3].abs() < 1e-6, "zero scale must stay 0: {m:?}");
+
+        let mut mdl = test_mdl();
+        mdl.raw_vertices = vec![RawVertex {
+            pos: [100.0, 0.0],
+            uv: [0.5, 0.5],
+            bone_indices: [0, 0, 0, 0],
+            bone_weights: [1.0, 0.0, 0.0, 0.0],
+        }];
+        mdl.anims[0].alpha_tracks = vec![vec![1.0, 0.0], vec![1.0, 1.0]];
+        let layer = PuppetAnimLayer {
+            scene_idx: 0,
+            id: None,
+            name: "blink".into(),
+            anim_id: Some(1),
+            visible: true,
+            rate: 1.0,
+            blend: 1.0,
+            additive: false,
+            playing: true,
+            frame: 1.0,
+            mirror_reverse: false,
+        };
+        let verts = mdl.evaluate_vertices(0.0, &[layer]);
+        assert!(verts[0].alpha.abs() < 1e-4, "expected vertex alpha 0, got {}", verts[0].alpha);
+    }
+
+    #[test]
+    fn synthetic_submesh_clipping_and_mdla6_alpha_tracks_parse() {
+        // Synthetic post-index submesh + clipping block ending right before MDLS.
+        let mut buf = Vec::new();
+        buf.push(0); // has_alt = 0
+        buf.push(1); // has_sub = 1
+        buf.extend_from_slice(&(32u32).to_le_bytes()); // 2 submeshes
+        for (bid, first, count) in [(0u32, 0u32, 3u32), (1u32, 3u32, 3u32)] {
+            buf.extend_from_slice(&bid.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&first.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+        }
+        buf.extend_from_slice(&1u32.to_le_bytes()); // clip_count = 1
+        buf.extend_from_slice(&42u32.to_le_bytes()); // id
+        buf.extend_from_slice(&0u32.to_le_bytes()); // unk1
+        buf.extend_from_slice(b"masks/clip_test\0");
+        buf.extend_from_slice(&0u32.to_le_bytes()); // invert = false
+        buf.extend_from_slice(&1u32.to_le_bytes()); // mode
+        buf.extend_from_slice(&1u32.to_le_bytes()); // target_submesh = 1
+        buf.extend_from_slice(&1u32.to_le_bytes()); // num_src = 1
+        buf.extend_from_slice(&0u32.to_le_bytes()); // src = 0
+        let mdls_off = buf.len();
+        buf.extend_from_slice(b"MDLS0004\0");
+
+        let (subs, clips) = parse_submeshes_and_clippings(&buf, 0, mdls_off, 6);
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[1].first_index, 3);
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].mask_path, "masks/clip_test");
+        assert_eq!(clips[0].target_submesh, 1);
+        assert_eq!(clips[0].src_submeshes, vec![0]);
+
+        // Synthetic MDLA0006 block with 1 bone, 2 frames, and an alpha track (1.0 -> 0.0).
+        let mut abuf = Vec::new();
+        abuf.extend_from_slice(b"MDLA0006\0");
+        abuf.extend_from_slice(&0u32.to_le_bytes()); // end_off
+        abuf.extend_from_slice(&1u32.to_le_bytes()); // num_anims
+        abuf.extend_from_slice(&99u32.to_le_bytes()); // id
+        abuf.extend_from_slice(&0u32.to_le_bytes()); // unk
+        abuf.extend_from_slice(b"blink\0single\0");
+        abuf.extend_from_slice(&30.0f32.to_le_bytes()); // fps
+        abuf.extend_from_slice(&1u32.to_le_bytes()); // frame_count
+        abuf.extend_from_slice(&0u32.to_le_bytes()); // unk
+        abuf.extend_from_slice(&1u32.to_le_bytes()); // abones = 1
+        abuf.extend_from_slice(&0u32.to_le_bytes());
+        abuf.extend_from_slice(&72u32.to_le_bytes()); // 2 frames * 36 bytes
+        for f in 0..2 {
+            abuf.extend_from_slice(&(f as f32).to_le_bytes()); // tx
+            abuf.extend_from_slice(&[0u8; 20]); // ty, tz, rx, ry, rz
+            abuf.extend_from_slice(&1.0f32.to_le_bytes()); // sx
+            abuf.extend_from_slice(&1.0f32.to_le_bytes()); // sy
+            abuf.extend_from_slice(&1.0f32.to_le_bytes()); // sz
+        }
+        abuf.extend_from_slice(&0u32.to_le_bytes()); // unk0
+        abuf.push(1); // has_alpha
+        abuf.extend_from_slice(&0u32.to_le_bytes());
+        abuf.extend_from_slice(&8u32.to_le_bytes()); // 2 floats
+        abuf.extend_from_slice(&1.0f32.to_le_bytes());
+        abuf.extend_from_slice(&0.0f32.to_le_bytes());
+
+        let parsed_anims = parse_mdla(&abuf, 0, 1).expect("mdla6 parsed");
+        assert_eq!(parsed_anims.len(), 1);
+        assert_eq!(parsed_anims[0].alpha_tracks, vec![vec![1.0, 0.0]]);
     }
 }

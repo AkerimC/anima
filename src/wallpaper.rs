@@ -111,7 +111,7 @@ impl Wallpaper {
                 .unwrap_or("wallpaper")
                 .to_string(),
             workshop_id: None,
-            preview: None,
+            preview: (kind == WallpaperKind::Image).then(|| path.clone()),
             tags: Vec::new(),
             project: None,
             properties: default_properties_for_kind(kind),
@@ -308,6 +308,21 @@ impl Wallpaper {
             "no wallpaper found in {} (expected project.json, wallpaper.toml, scene.pkg or a media file)",
             dir.display()
         )
+    }
+
+    /// Path that `Request::Set` expects: folder for packaged/project wallpapers,
+    /// file path for standalone image/video/shader files so sibling files are
+    /// not chosen alphabetically instead.
+    pub fn set_target_path(&self) -> PathBuf {
+        if self.workshop_id.is_some()
+            || self.root.join("project.json").is_file()
+            || self.root.join("wallpaper.toml").is_file()
+            || self.root.join("scene.toml").is_file()
+        {
+            self.root.clone()
+        } else {
+            self.entry.clone()
+        }
     }
 
     /// Human readable one line description used by `anima status`.
@@ -2117,7 +2132,7 @@ pub fn kind_from_extension(path: &Path) -> Result<WallpaperKind> {
         .unwrap_or("")
         .to_ascii_lowercase();
     let kind = match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "avif" | "tga" | "tex" => {
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "tga" | "ico" | "pnm" | "hdr" | "tex" => {
             WallpaperKind::Image
         }
         "mp4" | "webm" | "mkv" | "mov" | "avi" | "m4v" | "ogv" => WallpaperKind::Video,
@@ -2129,32 +2144,63 @@ pub fn kind_from_extension(path: &Path) -> Result<WallpaperKind> {
     Ok(kind)
 }
 
-/// Scan a directory for wallpapers (used by `anima list`).
-pub fn scan(dir: &Path) -> BTreeMap<String, PathBuf> {
-    let mut found = BTreeMap::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return found;
+fn is_package_dir(path: &Path) -> bool {
+    path.join("project.json").exists()
+        || path.join("wallpaper.toml").exists()
+        || path.join("scene.toml").exists()
+        || path.join("scene.json").exists()
+        || path.join("scene.pkg").exists()
+}
+
+fn scan_into(root: &Path, current: &Path, depth: usize, found: &mut BTreeMap<String, PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(current) else {
+        return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        let name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default()
-            .to_string();
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if fname.starts_with('.') {
+            continue;
+        }
+        let rel_key = path
+            .strip_prefix(root)
+            .ok()
+            .and_then(|p| p.to_str())
+            .map(|s| s.replace('\\', "/"))
+            .unwrap_or_else(|| fname.to_string());
         if path.is_dir() {
-            if path.join("project.json").exists()
-                || path.join("wallpaper.toml").exists()
-                || path.join("scene.toml").exists()
-                || path.join("scene.json").exists()
-                || path.join("scene.pkg").exists()
-            {
-                found.insert(name, path);
+            if is_package_dir(&path) {
+                found.insert(rel_key, path);
+            } else if depth < 2 {
+                scan_into(root, &path, depth + 1, found);
             }
         } else if kind_from_extension(&path).is_ok() {
-            found.insert(name, path);
+            found.insert(rel_key, path);
         }
     }
+}
+
+/// Scan a directory (or single wallpaper file) for wallpapers (used by `anima list`).
+///
+/// Recurses up to 2 levels into non-package organizational subfolders, while treating
+/// package directories (`project.json` / `wallpaper.toml` / `scene.*`) as atomic items
+/// and ignoring hidden entries starting with `.`.
+pub fn scan(dir: &Path) -> BTreeMap<String, PathBuf> {
+    let mut found = BTreeMap::new();
+    if dir.is_file() {
+        if kind_from_extension(dir).is_ok() {
+            let key = dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("wallpaper")
+                .to_string();
+            found.insert(key, dir.to_path_buf());
+        }
+        return found;
+    }
+    scan_into(dir, dir, 0, &mut found);
     found
 }
 
@@ -2179,6 +2225,31 @@ pub fn steam_workshop_dirs() -> Vec<PathBuf> {
         }
     }
     dirs
+}
+
+/// Scan a list of wallpaper roots (directories or individual wallpaper files),
+/// returning resolved wallpapers in list order, sorted by title within each entry
+/// and deduplicated by canonical entry path.
+pub fn collect_from_dirs(dirs: &[PathBuf]) -> Vec<Wallpaper> {
+    let mut items = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for dir in dirs {
+        if !dir.exists() {
+            continue;
+        }
+        let mut dir_items: Vec<Wallpaper> = scan(dir)
+            .into_values()
+            .filter_map(|p| Wallpaper::resolve(&p).ok())
+            .collect();
+        dir_items.sort_by_key(|a| a.title.to_lowercase());
+        for wp in dir_items {
+            let key = std::fs::canonicalize(&wp.entry).unwrap_or_else(|_| wp.entry.clone());
+            if seen.insert(key) {
+                items.push(wp);
+            }
+        }
+    }
+    items
 }
 
 /// Scan all Steam Workshop Wallpaper Engine items installed on the machine.
@@ -2223,19 +2294,24 @@ fn find_by_id_or_name(query: &str) -> Option<PathBuf> {
         }
     }
 
-    // 2. Check configured wallpapers_dir and ./examples/wallpapers.
+    // 2. Check configured wallpaper_dirs (and ./examples/wallpapers when using defaults).
     let cfg = crate::config::Config::load(&crate::util::config_path()).unwrap_or_default();
-    let search_dirs = [
-        cfg.wallpapers_dir(),
-        PathBuf::from("examples/wallpapers"),
-    ];
-    for d in search_dirs {
-        let exact = d.join(query);
-        if exact.exists() {
-            return Some(exact);
+    for d in cfg.scan_dirs() {
+        if d.is_dir() {
+            let exact = d.join(query);
+            if exact.exists() {
+                return Some(exact);
+            }
         }
         for (name, path) in scan(&d) {
-            if name.to_ascii_lowercase() == q_lower || name.to_ascii_lowercase().contains(&q_lower)
+            let leaf = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&name)
+                .to_ascii_lowercase();
+            if name.to_ascii_lowercase() == q_lower
+                || leaf == q_lower
+                || name.to_ascii_lowercase().contains(&q_lower)
             {
                 return Some(path);
             }
@@ -2495,5 +2571,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn collect_from_dirs_scans_multiple_roots_and_deduplicates() {
+        let base = std::env::temp_dir().join(format!("anima-collect-dirs-{}", std::process::id()));
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        let sub = dir_a.join("sub");
+        let pkg = dir_a.join("pkg_wp");
+        let pkg_materials = pkg.join("materials");
+        let hidden = dir_a.join(".git");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&pkg_materials).unwrap();
+        std::fs::create_dir_all(&hidden).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let img_a = dir_a.join("alpha.png");
+        let img_sub = sub.join("nested.jpg");
+        let pkg_json = pkg.join("project.json");
+        let pkg_inner_img = pkg_materials.join("internal.png");
+        let hidden_img = hidden.join("hidden.png");
+        let shader_b = dir_b.join("beta.frag");
+        let standalone = base.join("standalone.png");
+
+        std::fs::write(&img_a, b"not-a-real-png").unwrap();
+        std::fs::write(&img_sub, b"not-a-real-jpg").unwrap();
+        std::fs::write(&pkg_json, r#"{"title":"MyPkg","type":"scene","file":"scene.json"}"#).unwrap();
+        std::fs::write(pkg.join("scene.json"), "{}").unwrap();
+        std::fs::write(&pkg_inner_img, b"inner").unwrap();
+        std::fs::write(&hidden_img, b"hidden").unwrap();
+        std::fs::write(&shader_b, b"// shader").unwrap();
+        std::fs::write(&standalone, b"not-a-real-png").unwrap();
+
+        // Duplicate entry of dir_a, nonexistent path, direct image file, subfolder, package, hidden dir.
+        let found = collect_from_dirs(&[
+            dir_a.clone(),
+            dir_a.clone(),
+            base.join("missing"),
+            dir_b.clone(),
+            standalone.clone(),
+        ]);
+        let titles: Vec<&str> = found.iter().map(|w| w.title.as_str()).collect();
+        assert_eq!(titles, vec!["alpha", "MyPkg", "nested", "beta", "standalone"]);
+        assert_eq!(found[0].preview.as_ref(), Some(&img_a));
+        assert_eq!(found[2].preview.as_ref(), Some(&img_sub));
+        assert_eq!(found[3].preview, None);
+        assert_eq!(found[4].preview.as_ref(), Some(&standalone));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

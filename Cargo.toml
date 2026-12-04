@@ -28,7 +28,7 @@ calloop-wayland-source = "0.4"
 glutin = "0.32"
 raw-window-handle = "0.6"
 glow = "0.18"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tga", "ico", "pnm", "hdr"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.9"

@@ -1870,10 +1870,18 @@ const PRELUDE: &str = r#"
   globalThis.thisObject = null;
 
   function parseVec(v) {
+    if (typeof v === 'number') {
+      var n = num(v, 0);
+      return new Vec3(n, n, n);
+    }
     if (Array.isArray(v)) return new Vec3(v[0], v[1], v[2]);
     if (v && typeof v === 'object') return new Vec3(v.x !== undefined ? v.x : v.r, v.y !== undefined ? v.y : v.g, v.z !== undefined ? v.z : v.b);
     if (typeof v === 'string') {
-      var p = v.trim().split(/\s+/).map(parseFloat);
+      var p = v.trim().split(/\s+/).filter(Boolean).map(parseFloat);
+      if (p.length === 1) {
+        var s = num(p[0], 0);
+        return new Vec3(s, s, s);
+      }
       return new Vec3(p[0], p[1], p[2]);
     }
     return new Vec3(0, 0, 0);
@@ -3699,6 +3707,36 @@ mod tests {
         );
         let v = out[0].value.as_array().unwrap();
         assert!(v[0].as_f64().unwrap() <= 1.0);
+    }
+
+    #[test]
+    fn scale_script_returning_scalar_expands_to_uniform_vec3() {
+        let mut host = SceneScripts::new(&serde_json::Map::new()).expect("host");
+        host.add_layer(&seed(617, "dragonink1"));
+        host.add_property_script(
+            617,
+            ScriptField::Scale,
+            "var initialValue = 1.0;\nexport function init(value) { initialValue = (typeof value === 'number') ? value : value.x; }\nexport function update() { return initialValue * 0.8; }",
+            json!("3.05556 3.05556 3.05556"),
+            &serde_json::Map::new(),
+            None,
+        );
+        let out = host.tick(
+            0.0,
+            0.016,
+            0.0,
+            [0.0, 0.0],
+            [1920.0, 1080.0],
+            [1920.0, 1080.0],
+            None,
+            &[frame(617)],
+        );
+        assert_eq!(out.len(), 1);
+        let v = out[0].value.as_array().unwrap();
+        let expected = 3.05556 * 0.8;
+        assert!((v[0].as_f64().unwrap() - expected).abs() < 1e-4);
+        assert!((v[1].as_f64().unwrap() - expected).abs() < 1e-4);
+        assert!((v[2].as_f64().unwrap() - expected).abs() < 1e-4);
     }
 
     #[test]

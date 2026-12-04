@@ -37,6 +37,11 @@ pub trait Compositor: Send + Sync {
     /// Window state, asked directly.
     fn window_state(&self) -> Option<WindowState>;
 
+    /// Output names whose active (or open special) workspace currently has tiled windows.
+    fn tiled_monitors(&self) -> Option<Vec<String>> {
+        None
+    }
+
     /// Where the characters' strip of the focused output is drawn right now
     /// (logical pixels). None: the strip is just the screen.
     fn strip(&self) -> Option<Strip> {

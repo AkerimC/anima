@@ -244,7 +244,8 @@ impl VideoRenderer {
             let rc = mpv_render_context_create(&mut ctx, handle, params.as_mut_ptr());
             if rc < 0 {
                 let msg = cstr(mpv_error_string(rc));
-                mpv_terminate_destroy(handle);
+                // `this` already owns `handle`; its `Drop` will terminate mpv
+                // and disconnect `wl_display` exactly once.
                 bail!("mpv_render_context_create failed: {msg}");
             }
             this.render_ctx = ctx;

@@ -134,6 +134,7 @@ impl ShaderRenderer {
 
         match result {
             Ok(program) => {
+                self.program.destroy(gl);
                 self.program = program;
                 self.error = None;
                 self.start = Instant::now();

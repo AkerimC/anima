@@ -150,9 +150,11 @@ impl Command {
     }
 }
 
-/// Start the control socket. Returns immediately; the listener lives on its
-/// own thread. `tx` feeds commands into the compositor event loop.
-pub fn serve(socket: &Path, tx: calloop::channel::Sender<Command>) -> Result<()> {
+/// Start the control socket. Returns immediately along with the bound socket's
+/// `(st_dev, st_ino)` identity; the listener lives on its own thread.
+pub fn serve(socket: &Path, tx: calloop::channel::Sender<Command>) -> Result<Option<(u64, u64)>> {
+    use std::os::unix::fs::MetadataExt;
+
     if socket.exists() {
         let _ = std::fs::remove_file(socket);
     }
@@ -163,6 +165,9 @@ pub fn serve(socket: &Path, tx: calloop::channel::Sender<Command>) -> Result<()>
     let listener = UnixListener::bind(socket)
         .with_context(|| format!("binding control socket {}", socket.display()))?;
     let _ = std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600));
+    let sock_id = std::fs::metadata(socket)
+        .ok()
+        .map(|m| (m.dev(), m.ino()));
 
     std::thread::Builder::new()
         .name("anima-ipc".into())
@@ -180,7 +185,7 @@ pub fn serve(socket: &Path, tx: calloop::channel::Sender<Command>) -> Result<()>
         })
         .context("spawning IPC thread")?;
 
-    Ok(())
+    Ok(sock_id)
 }
 
 fn handle_connection(stream: UnixStream, tx: calloop::channel::Sender<Command>) -> Result<()> {

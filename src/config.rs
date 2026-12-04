@@ -49,6 +49,10 @@ pub struct General {
     pub pause_on_fullscreen: bool,
     /// Freeze animated wallpapers when the focused window is maximized.
     pub pause_on_maximized: bool,
+    /// Freeze animated wallpapers while tiled windows are on a monitor's active workspace.
+    pub pause_on_tiled: bool,
+    /// Frame rate cap while tiled windows are on a monitor's active workspace (0 disables).
+    pub tiled_fps: u32,
     /// Reduce work when running on battery.
     pub pause_on_battery: bool,
     /// Frame rate cap while on battery.
@@ -63,6 +67,8 @@ pub struct General {
     /// Internal render scale for web wallpapers, 0.25..=1.0 of the output.
     /// Lower renders fewer pixels and upscales; 1.0 is unscaled.
     pub web_scale: f32,
+    /// Internal render scale for Wallpaper Engine scene wallpapers, 0.25..=1.0 of the output.
+    pub scene_scale: f32,
     /// Compositor backend: `auto` (detect), `hyprland`, `niri` or `generic`.
     /// `ANIMA_COMPOSITOR` overrides this. Changing it needs an animad restart.
     #[serde(default = "default_compositor")]
@@ -71,6 +77,9 @@ pub struct General {
     pub default_wallpaper: Option<String>,
     /// Where `anima list` looks for wallpapers.
     pub wallpapers_dir: Option<String>,
+    /// Additional/custom directories scanned for wallpapers (`None` = defaults).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallpaper_dirs: Option<Vec<String>>,
     /// Automatic slideshow / playlist interval in seconds (0 = disabled).
     pub playlist_interval_secs: u64,
     /// Shuffle playlist order when advancing.
@@ -94,15 +103,19 @@ impl Default for General {
             audio_capture: true,
             pause_on_fullscreen: true,
             pause_on_maximized: false,
+            pause_on_tiled: false,
+            tiled_fps: 0,
             pause_on_battery: false,
             battery_fps: 30,
             low_battery_pause: 15,
             hwdec: "auto-safe".into(),
             web_fps: 30,
             web_scale: 1.0,
+            scene_scale: 1.0,
             compositor: default_compositor(),
             default_wallpaper: None,
             wallpapers_dir: None,
+            wallpaper_dirs: None,
             playlist_interval_secs: 0,
             playlist_shuffle: false,
             playlist: Vec::new(),
@@ -110,7 +123,7 @@ impl Default for General {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MonitorConfig {
     /// Output name as reported by the compositor, e.g. `eDP-1` or `DP-1`.
@@ -255,6 +268,16 @@ impl Config {
         }
     }
 
+    /// Internal render scale for scene wallpapers, clamped to 0.25..=1.0.
+    pub fn scene_scale(&self) -> f32 {
+        let s = self.general.scene_scale;
+        if s.is_finite() {
+            s.clamp(0.25, 1.0)
+        } else {
+            1.0
+        }
+    }
+
     /// Drop saved property overrides whose wallpaper no longer exists: a
     /// deleted local folder, or a removed Steam Workshop item.  Keys are
     /// `"<monitor>::<wallpaper_id>"`, where a workshop wallpaper uses its id
@@ -268,6 +291,18 @@ impl Config {
             .into_iter()
             .filter(|d| d.is_dir())
             .collect();
+        let custom_dirs: Vec<PathBuf> = self
+            .general
+            .wallpaper_dirs
+            .as_ref()
+            .map(|dirs| {
+                dirs.iter()
+                    .filter(|p| !p.trim().is_empty())
+                    .map(|p| util::expand_path(p, Some(&util::config_dir())))
+                    .filter(|d| d.is_dir())
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut removed = 0;
         self.wallpaper_properties.retain(|key, props| {
             if props.is_empty() {
@@ -280,7 +315,9 @@ impl Config {
             let is_workshop_id =
                 !wp_id.is_empty() && wp_id.bytes().all(|b| b.is_ascii_digit());
             let exists = if is_workshop_id {
-                workshop_dirs.is_empty() || workshop_dirs.iter().any(|d| d.join(wp_id).is_dir())
+                (workshop_dirs.is_empty() && custom_dirs.is_empty())
+                    || workshop_dirs.iter().any(|d| d.join(wp_id).is_dir())
+                    || custom_dirs.iter().any(|d| d.join(wp_id).is_dir())
             } else {
                 Path::new(wp_id).exists()
             };
@@ -297,12 +334,65 @@ impl Config {
         self.general
             .wallpapers_dir
             .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
             .map(|p| util::expand_path(p, Some(&util::config_dir())))
             .unwrap_or_else(|| {
-                dirs::picture_dir()
-                    .unwrap_or_else(|| PathBuf::from("/tmp"))
-                    .join("Wallpapers")
+                let xdg = dirs::picture_dir().map(|d| d.join("Wallpapers"));
+                if let Some(ref p) = xdg
+                    && p.is_dir()
+                {
+                    return p.clone();
+                }
+                if let Some(home_pics) = dirs::home_dir().map(|h| h.join("Pictures").join("Wallpapers"))
+                    && home_pics.is_dir()
+                {
+                    return home_pics;
+                }
+                xdg.unwrap_or_else(|| PathBuf::from("/tmp/Wallpapers"))
             })
+    }
+
+    /// Default directories scanned when `general.wallpaper_dirs` is not set:
+    /// the primary wallpapers directory followed by detected Steam Workshop folders.
+    pub fn default_wallpaper_dirs(&self) -> Vec<PathBuf> {
+        let mut out = Vec::with_capacity(4);
+        out.push(self.wallpapers_dir());
+        out.extend(
+            crate::wallpaper::steam_workshop_dirs()
+                .into_iter()
+                .filter(|d| d.is_dir()),
+        );
+        dedup_paths(out)
+    }
+
+    /// All configured wallpaper directories, expanded and deduplicated.
+    ///
+    /// When `general.wallpaper_dirs` is `None`, falls back to [`Self::default_wallpaper_dirs`].
+    /// When `Some(list)`, returns that exact list (so an explicit empty list stays empty).
+    pub fn wallpaper_dirs(&self) -> Vec<PathBuf> {
+        match self.general.wallpaper_dirs.as_ref() {
+            Some(dirs) => dedup_paths(
+                dirs.iter()
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(|p| util::expand_path(p, Some(&util::config_dir()))),
+            ),
+            None => self.default_wallpaper_dirs(),
+        }
+    }
+
+    /// Directories actually scanned for wallpaper discovery.
+    ///
+    /// Includes bundled `./examples/wallpapers` when using defaults (`wallpaper_dirs = None`).
+    pub fn scan_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = self.wallpaper_dirs();
+        let examples = Path::new("examples/wallpapers");
+        if self.general.wallpaper_dirs.is_none() && examples.is_dir() {
+            dirs.push(examples.to_path_buf());
+        }
+        dedup_paths(dirs)
     }
 
     fn wp_prop_key(monitor: &str, wp_id: &str) -> String {
@@ -356,6 +446,18 @@ impl Config {
             }
         }
     }
+}
+
+fn dedup_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for p in paths {
+        let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen.insert(key) {
+            out.push(p);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -421,6 +523,50 @@ mod config_tests {
         assert_eq!(cfg.web_scale(), 1.0);
         cfg.general.web_scale = f32::NAN;
         assert_eq!(cfg.web_scale(), 1.0);
+        assert_eq!(Config::default().scene_scale(), 1.0);
+        cfg.general.scene_scale = 0.0;
+        assert_eq!(cfg.scene_scale(), 0.25);
+        cfg.general.scene_scale = 4.0;
+        assert_eq!(cfg.scene_scale(), 1.0);
+        cfg.general.scene_scale = f32::NAN;
+        assert_eq!(cfg.scene_scale(), 1.0);
+    }
+
+    #[test]
+    fn wallpaper_dirs_defaults_and_respects_custom_and_empty_lists() {
+        let mut cfg = Config::default();
+        cfg.general.wallpapers_dir = Some("/tmp/anima-test-primary".into());
+        let defaults = cfg.wallpaper_dirs();
+        assert_eq!(defaults.first(), Some(&PathBuf::from("/tmp/anima-test-primary")));
+
+        cfg.general.wallpaper_dirs = Some(vec![
+            "/tmp/anima-a".into(),
+            "   ".into(),
+            "/tmp/anima-a".into(),
+            "/tmp/anima-b".into(),
+        ]);
+        assert_eq!(
+            cfg.wallpaper_dirs(),
+            vec![PathBuf::from("/tmp/anima-a"), PathBuf::from("/tmp/anima-b")]
+        );
+
+        cfg.general.wallpaper_dirs = Some(Vec::new());
+        assert!(cfg.wallpaper_dirs().is_empty());
+    }
+
+    #[test]
+    fn tiled_pause_and_fps_defaults_and_round_trip() {
+        let def = Config::default();
+        assert!(!def.general.pause_on_tiled);
+        assert_eq!(def.general.tiled_fps, 0);
+
+        let mut cfg = Config::default();
+        cfg.general.pause_on_tiled = true;
+        cfg.general.tiled_fps = 15;
+        let encoded = toml::to_string_pretty(&cfg).unwrap();
+        let decoded: Config = toml::from_str(&encoded).unwrap();
+        assert!(decoded.general.pause_on_tiled);
+        assert_eq!(decoded.general.tiled_fps, 15);
     }
 }
 

@@ -17,13 +17,37 @@ fn has_service() -> bool {
     quiet(Command::new("systemctl").args(["--user", "is-enabled", "animad"]))
 }
 
+/// Spawn a short-lived child process and reap it on a background thread so
+/// finished child commands do not accumulate as zombies.
+pub fn spawn_reaped(mut cmd: Command) {
+    if let Ok(mut child) = cmd.spawn() {
+        let _ = std::thread::Builder::new()
+            .name("anima-reaper".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+}
+
 /// Asked every couple of seconds while the window is open: a look at /proc
-/// is cheaper than starting pgrep.
+/// is cheaper than starting pgrep, ignoring zombie ('Z') or dead ('X') entries.
 pub fn running() -> bool {
     let Ok(procs) = std::fs::read_dir("/proc") else { return false };
     procs.flatten().any(|p| {
-        p.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit())
-            && std::fs::read_to_string(p.path().join("comm")).is_ok_and(|c| c.trim_end() == "animad")
+        if !p.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        if !std::fs::read_to_string(p.path().join("comm"))
+            .is_ok_and(|c| c.trim_end() == "animad")
+        {
+            return false;
+        }
+        std::fs::read_to_string(p.path().join("stat")).is_ok_and(|stat| {
+            let state = stat
+                .rsplit_once(") ")
+                .and_then(|(_, rest)| rest.as_bytes().first().copied());
+            !matches!(state, Some(b'Z' | b'X'))
+        })
     })
 }
 
@@ -41,12 +65,20 @@ pub fn start() {
             cmd.stdout(log).stderr(err);
         }
     }
-    let _ = cmd.spawn();
+    spawn_reaped(cmd);
 }
 
 pub fn stop() {
     if has_service() {
         quiet(Command::new("systemctl").args(["--user", "stop", "animad"]));
+    } else {
+        let _ = anima::ipc::request(&anima::util::socket_path(), &anima::ipc::Request::Quit);
+        for _ in 0..20 {
+            if !running() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
     }
     quiet(Command::new("pkill").args(["-x", "animad"]));
 }
@@ -76,13 +108,19 @@ pub fn reload() {
 }
 
 pub fn game(name: &str) {
-    let _ = Command::new(bin("anima")).args(["game", name]).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let mut cmd = Command::new(bin("anima"));
+    cmd.args(["game", name]).stdout(Stdio::null()).stderr(Stdio::null());
+    spawn_reaped(cmd);
 }
 
 pub fn weather(name: &str) {
-    let _ = Command::new(bin("anima")).args(["weather", name]).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let mut cmd = Command::new(bin("anima"));
+    cmd.args(["weather", name]).stdout(Stdio::null()).stderr(Stdio::null());
+    spawn_reaped(cmd);
 }
 
 pub fn race() {
-    let _ = Command::new(bin("anima")).arg("race").stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let mut cmd = Command::new(bin("anima"));
+    cmd.arg("race").stdout(Stdio::null()).stderr(Stdio::null());
+    spawn_reaped(cmd);
 }

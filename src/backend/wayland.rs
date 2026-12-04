@@ -116,8 +116,8 @@ pub fn run(opts: RunOptions) -> Result<()> {
     }
     .context("creating the EGL display (is libEGL installed?)")?;
 
-    let egl_config = pick_config(&egl_display, false)?;
-    let egl_alpha_config = pick_config(&egl_display, true).unwrap_or_else(|_| egl_config.clone());
+    let egl_alpha_config =
+        pick_config(&egl_display, true).or_else(|_| pick_config(&egl_display, false))?;
     let audio = AudioAnalyzer::spawn(false);
     let lyrics = LyricsEngine::spawn(false);
     let media = MediaTracker::spawn(false);
@@ -133,7 +133,6 @@ pub fn run(opts: RunOptions) -> Result<()> {
         output_state,
         qh: qh.clone(),
         egl_display,
-        egl_config,
         egl_alpha_config,
         config,
         config_path,
@@ -149,6 +148,7 @@ pub fn run(opts: RunOptions) -> Result<()> {
         any_fullscreen: false,
         fs_visits: false,
         any_maximized: false,
+        tiled_monitors: Vec::new(),
         on_battery: false,
         battery_percent: None,
         last_battery_check: Instant::now() - Duration::from_secs(3600),
@@ -173,7 +173,7 @@ pub fn run(opts: RunOptions) -> Result<()> {
             }
         })
         .map_err(|err| anyhow::anyhow!("inserting IPC source: {err}"))?;
-    ipc::serve(&app.socket, cmd_tx)?;
+    let sock_id = ipc::serve(&app.socket, cmd_tx)?;
 
     let (gov_tx, gov_rx) = calloop::channel::channel();
     handle
@@ -183,6 +183,7 @@ pub fn run(opts: RunOptions) -> Result<()> {
             }
         })
         .map_err(|err| anyhow::anyhow!("inserting governor source: {err}"))?;
+    super::governor::set_character_active(app.config.character.enabled);
     spawn_governor(gov_tx);
 
     // First roundtrip: discover outputs (this creates the layer surfaces).
@@ -230,7 +231,14 @@ pub fn run(opts: RunOptions) -> Result<()> {
         let last = app.outputs.len() - 1;
         app.teardown_output(last);
     }
-    let _ = std::fs::remove_file(&app.socket);
+    if let Some(expected) = sock_id {
+        if let Ok(meta) = std::fs::metadata(&app.socket) {
+            use std::os::unix::fs::MetadataExt;
+            if (meta.dev(), meta.ino()) == expected {
+                let _ = std::fs::remove_file(&app.socket);
+            }
+        }
+    }
     log::info!("anima stopped");
     Ok(())
 }
@@ -274,6 +282,34 @@ struct FrontOverlayCtx {
     lock_fbo: Option<(glow::Framebuffer, glow::Texture, (i32, i32))>,
 }
 
+impl FrontOverlayCtx {
+    /// Release OpenGL and EGL resources while `self.layer` (`wl_surface`) is
+    /// still alive, avoiding use-after-free in `libwayland-egl`.
+    fn teardown(mut self) {
+        if let (Some(c), Some(s)) = (&self.gl_context, &self.gl_surface) {
+            let _ = c.make_current(s);
+        }
+        if let Some(gl) = self.gl.as_ref() {
+            if let Some(mut ch) = self.character.take() {
+                ch.destroy(gl);
+            }
+            self.windows.destroy(gl);
+            if let Some((fbo, tex, _)) = self.lock_fbo.take() {
+                unsafe {
+                    gl.delete_framebuffer(fbo);
+                    gl.delete_texture(tex);
+                }
+            }
+        }
+        if self.windowed {
+            compositor::current().set_window_mode(false);
+        }
+        self.gl = None;
+        drop(self.gl_surface.take());
+        drop(self.gl_context.take());
+    }
+}
+
 struct OutputCtx {
     output: wl_output::WlOutput,
     layer: LayerSurface,
@@ -285,6 +321,7 @@ struct OutputCtx {
     scale: i32,
     configured: bool,
     paused: bool,
+    wp_paused: bool,
     user_paused: bool,
     gl_surface: Option<glutin::surface::Surface<WindowSurface>>,
     gl_context: Option<glutin::context::PossiblyCurrentContext>,
@@ -300,6 +337,7 @@ struct OutputCtx {
     animating: bool,
     due_at: Option<Instant>,
     last_render: Instant,
+    paused_since: Option<Instant>,
     start: Instant,
     frames: u64,
     fps_since: Instant,
@@ -324,6 +362,7 @@ impl OutputCtx {
             scale: 1,
             configured: false,
             paused: false,
+            wp_paused: false,
             user_paused: false,
             gl_surface: None,
             gl_context: None,
@@ -338,6 +377,7 @@ impl OutputCtx {
             animating: true,
             due_at: None,
             last_render: Instant::now(),
+            paused_since: None,
             start: Instant::now(),
             frames: 0,
             fps_since: Instant::now(),
@@ -357,7 +397,6 @@ pub struct App {
     output_state: OutputState,
     qh: QueueHandle<App>,
     egl_display: Display,
-    egl_config: glutin::config::Config,
     egl_alpha_config: glutin::config::Config,
 
     config: Config,
@@ -377,6 +416,7 @@ pub struct App {
     /// Fullscreen, but an app the characters may visit.
     fs_visits: bool,
     any_maximized: bool,
+    tiled_monitors: Vec<String>,
     on_battery: bool,
     battery_percent: Option<u8>,
     last_battery_check: Instant,
@@ -418,9 +458,37 @@ impl App {
             .unwrap_or_else(|| format!("output-{idx}"))
     }
 
+    fn output_has_tiled(&self, idx: usize) -> bool {
+        let name = self.monitor_name(idx);
+        self.tiled_monitors.iter().any(|m| m == &name)
+    }
+
+    fn front_char_active(&self, idx: usize) -> bool {
+        let Some(oc) = self.outputs.get(idx) else {
+            return false;
+        };
+        self.config.character.enabled
+            && oc.character.is_none()
+            && oc.front_overlay.as_ref().is_some_and(|fo| {
+                fo.configured && fo.character.is_some() && !oc.overlay_hidden
+            })
+    }
+
+    fn wallpaper_paused_by_tiled(&self, idx: usize) -> bool {
+        self.config.general.pause_on_tiled
+            && self.output_has_tiled(idx)
+            && self
+                .outputs
+                .get(idx)
+                .is_some_and(|oc| oc.frames >= TILED_PAUSE_WARMUP_FRAMES)
+    }
+
     fn effective_fps(&self, idx: usize) -> u32 {
         let name = self.monitor_name(idx);
         let mut fps = self.config.fps_for(&name);
+        if self.config.general.tiled_fps > 0 && self.output_has_tiled(idx) {
+            fps = fps.min(self.config.general.tiled_fps.clamp(1, 360));
+        }
         if self.on_battery {
             fps = fps.min(self.config.general.battery_fps.max(1));
         }
@@ -429,7 +497,8 @@ impl App {
         // overlay is still animating. Cap those redraws (the wallpaper itself
         // does not change) instead of running at the full wallpaper fps.
         if let Some(oc) = self.outputs.get(idx) {
-            let wallpaper_animated = oc.renderer.as_ref().is_some_and(|r| r.is_animated());
+            let wallpaper_animated = oc.renderer.as_ref().is_some_and(|r| r.is_animated())
+                && !self.wallpaper_paused_by_tiled(idx);
             let character_active = self.config.character.enabled
                 && (oc.character.is_some()
                     || oc.front_overlay.as_ref().is_some_and(|fo| {
@@ -454,15 +523,17 @@ impl App {
         }
         let mut any_needs_audio = false;
         let mut any_char_audio = false;
-        for oc in &self.outputs {
+        for (i, oc) in self.outputs.iter().enumerate() {
             if oc.paused {
                 continue;
             }
-            let wp_audio = oc
-                .renderer
-                .as_ref()
-                .map(|r| r.uses_audio())
-                .unwrap_or(false);
+            let wp_paused = self.wallpaper_paused_by_tiled(i);
+            let wp_audio = !wp_paused
+                && oc
+                    .renderer
+                    .as_ref()
+                    .map(|r| r.uses_audio())
+                    .unwrap_or(false);
             let char_audio = oc
                 .character
                 .as_ref()
@@ -482,8 +553,10 @@ impl App {
     }
 
     fn update_media_state(&self) {
-        let any_needs_media = self.outputs.iter().any(|oc| {
-            !oc.paused && oc.renderer.as_ref().is_some_and(|r| r.uses_media())
+        let any_needs_media = self.outputs.iter().enumerate().any(|(i, oc)| {
+            !oc.paused
+                && !self.wallpaper_paused_by_tiled(i)
+                && oc.renderer.as_ref().is_some_and(|r| r.uses_media())
         });
         self.media.set_enabled(any_needs_media);
     }
@@ -583,18 +656,8 @@ impl App {
             }
         } else {
             // Tear down front overlay surface if it was active.
-            if let Some(mut fo) = self.outputs[idx].front_overlay.take() {
-                if let (Some(ctx), Some(surf)) = (&fo.gl_context, &fo.gl_surface) {
-                    let _ = ctx.make_current(surf);
-                }
-                if let Some(mut ch) = fo.character.take() {
-                    if let Some(gl) = fo.gl.as_ref() {
-                        ch.destroy(gl);
-                    }
-                }
-                fo.gl = None;
-                drop(fo.gl_surface.take());
-                drop(fo.gl_context.take());
+            if let Some(fo) = self.outputs[idx].front_overlay.take() {
+                fo.teardown();
             }
 
             // Build character in the background wallpaper GL context.
@@ -739,7 +802,13 @@ impl App {
             return;
         }
 
+        self.outputs[idx].frames = 0;
+        self.outputs[idx].start = Instant::now();
+        self.outputs[idx].paused_since = None;
+        self.outputs[idx].paused = self.desired_paused(idx);
+
         let config = &self.config;
+        let wp_paused_tiled = self.wallpaper_paused_by_tiled(idx);
         let oc = &mut self.outputs[idx];
         if let (Some(ctx), Some(surf)) = (&oc.gl_context, &oc.gl_surface) {
             let _ = ctx.make_current(surf);
@@ -790,7 +859,10 @@ impl App {
                     &config.general.hwdec,
                     wp.project.as_ref(),
                 )
-                .map(|r| Box::new(r) as Box<dyn Renderer>),
+                .map(|mut r| {
+                    r.set_render_scale(config.scene_scale());
+                    Box::new(r) as Box<dyn Renderer>
+                }),
                 WallpaperKind::Web => WebRenderer::new(
                     gl,
                     &wp.root,
@@ -812,7 +884,9 @@ impl App {
 
         match built {
             Ok(mut renderer) => {
-                renderer.set_paused(oc.paused);
+                let wp_paused = oc.paused || wp_paused_tiled;
+                oc.wp_paused = wp_paused;
+                renderer.set_paused(wp_paused);
                 if matches!(oc.wallpaper.as_ref().map(|w| &w.kind), Some(WallpaperKind::Scene)) {
                     let muted = config.mute_for(&name);
                     let _ = renderer.set_property("mute", if muted { "true" } else { "false" });
@@ -894,17 +968,14 @@ impl App {
     }
 
     /// Whether the character overlay is the only animated content on this
-    /// output, i.e. a static wallpaper plus a visible front-layer character.
+    /// output, i.e. a static (or tiled-paused) wallpaper plus a visible front-layer character.
     fn overlay_drives(&self, idx: usize) -> bool {
         let Some(oc) = self.outputs.get(idx) else {
             return false;
         };
-        let static_wallpaper = oc.renderer.as_ref().is_some_and(|r| !r.is_animated());
-        static_wallpaper
-            && oc.character.is_none()
-            && oc.front_overlay.as_ref().is_some_and(|fo| {
-                fo.configured && fo.character.is_some() && !oc.overlay_hidden
-            })
+        let wallpaper_idle = oc.renderer.as_ref().is_some_and(|r| !r.is_animated())
+            || (self.wallpaper_paused_by_tiled(idx) && oc.frames > 0);
+        wallpaper_idle && self.front_char_active(idx)
     }
 
     /// Back to the screen: the usual frames take over again.
@@ -1026,15 +1097,18 @@ impl App {
 
     fn render_now(&mut self, idx: usize) -> bool {
         let name = self.monitor_name(idx);
-        if self.outputs[idx].paused {
+        if self.outputs[idx].paused && self.outputs[idx].frames > 0 {
             self.outputs[idx].animating = false;
             return false;
         }
         if self.outputs[idx].gl.is_none() {
             return false;
         }
-        self.arm_frame(idx);
+        if !self.outputs[idx].paused {
+            self.arm_frame(idx);
+        }
 
+        let overlay_drives = self.overlay_drives(idx);
         let audio_snap = self.audio.snapshot();
         let lyric_snap = self.lyrics.sample();
         let media_snap = self.media.snapshot();
@@ -1067,8 +1141,8 @@ impl App {
         let info = FrameInfo {
             width: oc.width,
             height: oc.height,
-            time: now.duration_since(oc.start).as_secs_f64(),
-            delta: now.duration_since(oc.last_render).as_secs_f64(),
+            time: now.saturating_duration_since(oc.start).as_secs_f64(),
+            delta: now.saturating_duration_since(oc.last_render).as_secs_f64().min(0.1),
             frame: oc.frames,
             paused: oc.paused,
             audio: audio_snap.bands,
@@ -1086,13 +1160,9 @@ impl App {
             return false;
         };
 
-        // Static wallpaper already on screen: redrawing it every character
-        // frame only burns GPU time, so leave both its buffer and swap alone.
-        let skip_wallpaper = oc.frames > 0 && oc.character.is_none() && {
-            !renderer.is_animated()
-        } && oc.front_overlay.as_ref().is_some_and(|fo| {
-            fo.configured && fo.character.is_some() && !oc.overlay_hidden
-        });
+        // Static (or tiled-paused) wallpaper already on screen: redrawing it every
+        // character frame only burns GPU time, so leave both its buffer and swap alone.
+        let skip_wallpaper = oc.frames > 0 && overlay_drives;
 
         let mut keep_going = if skip_wallpaper {
             false
@@ -1242,12 +1312,25 @@ impl App {
             log::debug!("monitor {name}: {fps:.0} fps");
             oc.fps_since = Instant::now();
         }
+        if oc.paused {
+            keep_going = false;
+        }
         oc.animating = keep_going;
         if audio_changed {
             self.update_audio_state();
         }
         if media_changed {
             self.update_media_state();
+        }
+        if self.config.general.pause_on_tiled
+            && self.output_has_tiled(idx)
+            && self.outputs[idx].frames == TILED_PAUSE_WARMUP_FRAMES
+        {
+            self.refresh_pause();
+            if self.outputs[idx].paused {
+                keep_going = false;
+                self.outputs[idx].animating = false;
+            }
         }
         keep_going
     }
@@ -1260,6 +1343,7 @@ impl App {
         let g = &self.config.general;
         let global = (g.pause_on_fullscreen && self.any_fullscreen && !self.fs_visits)
             || (g.pause_on_maximized && self.any_maximized)
+            || (self.wallpaper_paused_by_tiled(idx) && !self.front_char_active(idx))
             || (g.pause_on_battery && self.on_battery)
             || (g.low_battery_pause > 0
                 && self
@@ -1289,21 +1373,46 @@ impl App {
                 if hide_overlay && !was_hidden {
                     self.hide_front_overlay(idx);
                     self.outputs[idx].overlay_hidden = true;
+                    if let Some(fo) = self.outputs[idx].front_overlay.as_mut() {
+                        fo.frame_pending = false;
+                    }
                 } else if !hide_overlay && was_hidden {
                     self.outputs[idx].overlay_hidden = false;
                 }
             }
-            if self.outputs[idx].paused == desired {
+            let wp_paused = desired || self.wallpaper_paused_by_tiled(idx);
+            let wp_paused_changed = self.outputs[idx].wp_paused != wp_paused;
+            if wp_paused_changed || self.outputs[idx].paused != desired {
+                if let Some(renderer) = &mut self.outputs[idx].renderer {
+                    renderer.set_paused(wp_paused);
+                }
+                self.outputs[idx].wp_paused = wp_paused;
+            }
+            let paused_changed = self.outputs[idx].paused != desired;
+            let needs_first_frame = desired && self.outputs[idx].configured && self.outputs[idx].frames == 0;
+            if !paused_changed && !wp_paused_changed && !needs_first_frame {
                 continue;
             }
             self.outputs[idx].paused = desired;
-            if let Some(renderer) = &mut self.outputs[idx].renderer {
-                renderer.set_paused(desired);
-            }
             if desired {
+                if paused_changed {
+                    self.outputs[idx].paused_since = Some(Instant::now());
+                }
                 self.outputs[idx].frame_pending = false;
                 self.outputs[idx].due_at = None;
-            } else {
+                if let Some(fo) = self.outputs[idx].front_overlay.as_mut() {
+                    fo.frame_pending = false;
+                }
+                if needs_first_frame {
+                    self.render_now(idx);
+                }
+            } else if paused_changed || !wp_paused {
+                if paused_changed {
+                    if let Some(since) = self.outputs[idx].paused_since.take() {
+                        self.outputs[idx].start += since.elapsed();
+                        self.outputs[idx].last_render = Instant::now() - Duration::from_millis(16);
+                    }
+                }
                 self.outputs[idx].animating = true;
                 self.schedule_render(idx);
             }
@@ -1391,19 +1500,15 @@ impl App {
                 .map(|p| util::expand_path(p, Some(&util::config_dir())))
                 .collect();
         }
-        let mut list: Vec<PathBuf> = wallpaper::scan(&self.config.wallpapers_dir())
-            .into_values()
-            .collect();
-        if list.is_empty() {
-            list = wallpaper::scan(Path::new("examples/wallpapers"))
-                .into_values()
-                .collect();
-        }
-        if list.is_empty() {
-            list = wallpaper::scan_workshop()
-                .into_iter()
-                .map(|w| w.root)
-                .collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut list = Vec::new();
+        for dir in self.config.scan_dirs() {
+            for path in wallpaper::scan(&dir).into_values() {
+                let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if seen.insert(key) {
+                    list.push(path);
+                }
+            }
         }
         list
     }
@@ -1519,7 +1624,12 @@ impl App {
                 continue;
             }
             if let Some(due) = oc.due_at {
-                if now >= due && !oc.frame_pending {
+                let pending = if self.overlay_drives(idx) {
+                    oc.front_overlay.as_ref().is_some_and(|f| f.frame_pending)
+                } else {
+                    oc.frame_pending
+                };
+                if now >= due && !pending {
                     self.outputs[idx].due_at = None;
                     self.render_now(idx);
                 }
@@ -1530,6 +1640,9 @@ impl App {
             }
             if oc.last_render.elapsed() > Duration::from_secs(2) {
                 self.outputs[idx].frame_pending = false;
+                if let Some(fo) = self.outputs[idx].front_overlay.as_mut() {
+                    fo.frame_pending = false;
+                }
                 self.render_now(idx);
             }
         }
@@ -1651,6 +1764,7 @@ impl App {
                             "scale": oc.scale,
                             "configured": oc.configured,
                             "paused": oc.paused,
+                            "tiled": self.output_has_tiled(i),
                             "user_paused": oc.user_paused,
                             "fps": self.effective_fps(i),
                             "frames": oc.frames,
@@ -1675,6 +1789,7 @@ impl App {
                         "focused_monitor": self.focused_monitor,
                         "fullscreen": self.any_fullscreen,
                         "maximized": self.any_maximized,
+                        "tiled_monitors": self.tiled_monitors,
                         "on_battery": self.on_battery,
                         "battery_percent": self.battery_percent,
                         "playlist_interval_secs": self.config.general.playlist_interval_secs,
@@ -1833,7 +1948,13 @@ impl App {
                     if let Some(r) = &mut self.outputs[idx].renderer {
                         let _ = r.set_property(&key, &value);
                     }
-                    if !self.outputs[idx].animating {
+                    if self.config.general.pause_on_tiled
+                        && self.output_has_tiled(idx)
+                        && self.outputs[idx].frames >= TILED_PAUSE_WARMUP_FRAMES
+                    {
+                        self.outputs[idx].frames = TILED_PAUSE_WARMUP_FRAMES - 2;
+                        self.refresh_pause();
+                    } else if !self.outputs[idx].animating {
                         self.outputs[idx].animating = true;
                         self.schedule_render(idx);
                     }
@@ -1865,6 +1986,7 @@ impl App {
                     result.push(serde_json::json!({
                         "monitor": name,
                         "wallpaper": self.outputs[idx].wallpaper.as_ref().map(|w| &w.title),
+                        "entry": self.outputs[idx].wallpaper.as_ref().map(|w| w.entry.display().to_string()),
                         "kind": self.outputs[idx].wallpaper.as_ref().map(|w| w.kind.as_str()),
                         "workshop_id": self.outputs[idx].wallpaper.as_ref().and_then(|w| w.workshop_id.as_deref()),
                         "schema": schema,
@@ -1935,7 +2057,13 @@ impl App {
                             }
                         }
                     }
-                    if !self.outputs[idx].animating {
+                    if self.config.general.pause_on_tiled
+                        && self.output_has_tiled(idx)
+                        && self.outputs[idx].frames >= TILED_PAUSE_WARMUP_FRAMES
+                    {
+                        self.outputs[idx].frames = TILED_PAUSE_WARMUP_FRAMES - 2;
+                        self.refresh_pause();
+                    } else if !self.outputs[idx].animating {
                         self.outputs[idx].animating = true;
                         self.schedule_render(idx);
                     }
@@ -2032,13 +2160,13 @@ impl App {
                 }
 
                 let new_cfg = self.config.character.clone();
+                super::governor::set_character_active(new_cfg.enabled);
                 for idx in 0..self.outputs.len() {
                     self.sync_character_surfaces(idx, true);
                     self.outputs[idx].animating = true;
                     self.schedule_render(idx);
                 }
-                self.update_audio_state();
-                self.update_media_state();
+                self.refresh_pause();
                 self.config_changed();
                 Response::with_data(
                     format!(
@@ -2069,6 +2197,7 @@ impl App {
                         }
                     }
                     self.config = config;
+                    super::governor::set_character_active(self.config.character.enabled);
                     for oc in self.outputs.iter_mut().filter(|_| team_changed) {
                         let (w, h) = (oc.width, oc.height);
                         if let Some(fo) = oc.front_overlay.as_mut() {
@@ -2096,9 +2225,37 @@ impl App {
                     Response::ok("characters updated")
                 }
                 Ok(config) => {
-                    self.config = config;
+                    crate::render::tuning::set(config.character.tuning);
+                    crate::render::character::weather::set_place(&config.character.weather_place);
+                    let old = std::mem::replace(&mut self.config, config);
+                    super::governor::set_character_active(self.config.character.enabled);
+                    if let Some(list) = compositor::current().tiled_monitors() {
+                        self.tiled_monitors = list;
+                    }
+                    let hwdec_changed = old.general.hwdec != self.config.general.hwdec;
+                    let web_changed = old.web_fps() != self.config.web_fps()
+                        || (old.web_scale() - self.config.web_scale()).abs() > f32::EPSILON;
+                    let scene_changed =
+                        (old.scene_scale() - self.config.scene_scale()).abs() > f32::EPSILON;
+                    let props_changed = old.wallpaper_properties != self.config.wallpaper_properties;
+                    let audio_changed = old.monitors != self.config.monitors;
+                    let char_changed = old.character != self.config.character;
                     for idx in 0..self.outputs.len() {
-                        self.assign_wallpaper(idx);
+                        let name = self.outputs[idx].name.clone().unwrap_or_default();
+                        let old_wp = old.wallpaper_for(&name);
+                        let new_wp = self.config.wallpaper_for(&name);
+                        let wp_changed = old_wp != new_wp
+                            || self.outputs[idx].error.is_some()
+                            || hwdec_changed
+                            || web_changed
+                            || scene_changed
+                            || props_changed
+                            || audio_changed;
+                        if wp_changed {
+                            self.assign_wallpaper(idx);
+                        } else if char_changed {
+                            self.sync_character_surfaces(idx, false);
+                        }
                     }
                     self.refresh_pause();
                     Response::ok("configuration reloaded")
@@ -2142,6 +2299,13 @@ impl App {
             GovernorEvent::Power => {
                 self.refresh_battery();
                 self.refresh_pause();
+            }
+            GovernorEvent::TiledMonitors(list) => {
+                if self.tiled_monitors != list {
+                    log::debug!("tiled monitors = {list:?}");
+                    self.tiled_monitors = list;
+                    self.refresh_pause();
+                }
             }
         }
     }
@@ -2286,7 +2450,9 @@ impl LayerShellHandler for App {
     fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
         if let Some((idx, is_overlay)) = self.output_index_for_layer(layer) {
             if is_overlay {
-                self.outputs[idx].front_overlay = None;
+                if let Some(fo) = self.outputs[idx].front_overlay.take() {
+                    fo.teardown();
+                }
             } else {
                 log::warn!(
                     "layer surface closed by compositor: {:?}",
@@ -2374,20 +2540,8 @@ impl App {
         }
         log::info!("output removed: {:?}", self.outputs[idx].name);
         let mut ctx = self.outputs.remove(idx);
-        if let Some(mut fo) = ctx.front_overlay.take() {
-            if let (Some(c), Some(s)) = (&fo.gl_context, &fo.gl_surface) {
-                let _ = c.make_current(s);
-            }
-            if let Some(mut ch) = fo.character.take() {
-                if let Some(gl) = fo.gl.as_ref() {
-                    ch.destroy(gl);
-                }
-            }
-            fo.gl = None;
-            // Same ordering rule as below: the EGL surface must be destroyed
-            // while its Wayland surface is alive.
-            drop(fo.gl_surface.take());
-            drop(fo.gl_context.take());
+        if let Some(fo) = ctx.front_overlay.take() {
+            fo.teardown();
         }
         if let (Some(c), Some(s)) = (ctx.gl_context.as_ref(), ctx.gl_surface.as_ref()) {
             let _ = c.make_current(s);
@@ -2433,10 +2587,11 @@ impl App {
         }
         if let Some(fo) = oc.front_overlay.as_mut() {
             let _ = fo.layer.wl_surface().set_buffer_scale(scale);
+            let (fw, fh) = if fo.windowed { (scale, scale) } else { (width, height) };
             if let (Some(ctx), Some(surface)) = (fo.gl_context.as_ref(), fo.gl_surface.as_ref()) {
                 if let (Some(w), Some(h)) = (
-                    NonZeroU32::new(width as u32),
-                    NonZeroU32::new(height as u32),
+                    NonZeroU32::new(fw as u32),
+                    NonZeroU32::new(fh as u32),
                 ) {
                     let _ = surface.resize(ctx, w, h);
                 }
@@ -2676,6 +2831,9 @@ const LOCK_BAND: f32 = 0.45;
 /// sends a property update every 35 ms while it is dragged, and every one of
 /// them used to rewrite the whole file.
 const CONFIG_SAVE_DELAY: Duration = Duration::from_millis(500);
+/// Minimum frames a freshly loaded wallpaper renders before `pause_on_tiled`
+/// freezes it, allowing async video/web decoders and intro scripts to settle.
+const TILED_PAUSE_WARMUP_FRAMES: u64 = 20;
 
 /// Turns a frame (premultiplied, bottom row first) into a PNG on a worker
 /// thread; a frame that arrives while the last is still being written is

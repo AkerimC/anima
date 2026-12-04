@@ -39,6 +39,8 @@ pub(crate) struct Ui {
     syncing: Cell<bool>,
     restart: Debounce,
     reload: Debounce,
+    pub(crate) refresh_library: RefCell<Option<Rc<dyn Fn()>>>,
+    pub(crate) refresh_folders_row: RefCell<Option<Rc<dyn Fn()>>>,
 }
 
 impl Ui {
@@ -70,6 +72,16 @@ impl Ui {
         if self.is_on() {
             self.reload.call(250, daemon::reload);
         }
+    }
+
+    pub(crate) fn notify_wallpaper_dirs_changed(&self) {
+        if let Some(f) = self.refresh_library.borrow().as_ref().cloned() {
+            f();
+        }
+        if let Some(f) = self.refresh_folders_row.borrow().as_ref().cloned() {
+            f();
+        }
+        self.reload_soon();
     }
 }
 
@@ -368,7 +380,9 @@ fn play_now(ui: &Rc<Ui>) -> gtk::Widget {
     open.add_css_class("suggested-action");
     open.connect_clicked(move |_| {
         if let Ok(me) = std::env::current_exe() {
-            let _ = std::process::Command::new(me).arg("--park").spawn();
+            let mut cmd = std::process::Command::new(me);
+            cmd.arg("--park");
+            crate::daemon::spawn_reaped(cmd);
         }
     });
     let row = adw::ActionRow::builder()
@@ -623,6 +637,57 @@ fn general_page(ui: &Rc<Ui>) -> gtk::Widget {
         group.add(&row);
     };
 
+    let folders_group = adw::PreferencesGroup::builder()
+        .title("Wallpapers")
+        .build();
+    let folders_row = adw::ActionRow::builder()
+        .title("Wallpaper folders")
+        .use_markup(false)
+        .build();
+    let manage_btn = gtk::Button::builder()
+        .label("Manage…")
+        .valign(gtk::Align::Center)
+        .build();
+    folders_row.add_suffix(&manage_btn);
+    folders_row.set_activatable_widget(Some(&manage_btn));
+
+    let refresh_summary: Rc<dyn Fn()> = Rc::new({
+        let row = folders_row.clone();
+        move || {
+            let (dirs, customized) = config::wallpaper_dirs();
+            let config_base = anima::util::config_dir();
+            let has_files = dirs
+                .iter()
+                .any(|d| anima::util::expand_path(d, Some(&config_base)).is_file());
+            let unit = if has_files { "paths" } else { "folders" };
+            let summary = match dirs.len() {
+                0 => "None configured (custom)".to_string(),
+                1 => format!(
+                    "{} ({})",
+                    dirs[0],
+                    if customized { "custom" } else { "defaults" }
+                ),
+                n => format!(
+                    "{} {} — {} ({})",
+                    n,
+                    unit,
+                    dirs[0],
+                    if customized { "custom" } else { "defaults" }
+                ),
+            };
+            row.set_subtitle(&summary);
+        }
+    });
+    *ui.refresh_folders_row.borrow_mut() = Some(refresh_summary.clone());
+    refresh_summary();
+
+    let ui_folders = ui.clone();
+    let btn_ref = manage_btn.clone();
+    manage_btn.connect_clicked(move |_| crate::library::open_folders_dialog(&ui_folders, &btn_ref));
+
+    folders_group.add(&folders_row);
+    page.add(&folders_group);
+
     let look = adw::PreferencesGroup::builder().title("Look").build();
     spin(
         &look,
@@ -795,6 +860,28 @@ fn general_page(ui: &Rc<Ui>) -> gtk::Widget {
     spin(
         &perf,
         "general",
+        "tiled_fps",
+        "Frame rate with tiled windows (0 = off)",
+        0.0,
+        0.0,
+        360.0,
+        1.0,
+        0,
+    );
+    spin(
+        &perf,
+        "general",
+        "scene_scale",
+        "Scene internal resolution",
+        1.0,
+        0.25,
+        1.0,
+        0.05,
+        2,
+    );
+    spin(
+        &perf,
+        "general",
         "web_fps",
         "Web wallpaper frame rate",
         30.0,
@@ -837,6 +924,13 @@ fn general_page(ui: &Rc<Ui>) -> gtk::Widget {
         "general",
         "pause_on_maximized",
         "Pause on maximized windows",
+        false,
+    );
+    switch(
+        &perf,
+        "general",
+        "pause_on_tiled",
+        "Pause on tiled windows",
         false,
     );
     switch(
@@ -902,6 +996,8 @@ pub fn build_window(app: &adw::Application) -> adw::ApplicationWindow {
         syncing: Cell::new(false),
         restart: Debounce::default(),
         reload: Debounce::default(),
+        refresh_library: RefCell::default(),
+        refresh_folders_row: RefCell::default(),
     });
 
     let u = ui.clone();

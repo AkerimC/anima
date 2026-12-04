@@ -83,7 +83,7 @@ fn parse_stat(text: &str) -> Option<(u64, u64)> {
     let v: Vec<u64> = f.filter_map(|x| x.parse().ok()).collect();
     let total: u64 = v.iter().take(8).sum();
     let idle = v.get(3)? + v.get(4).copied().unwrap_or(0);
-    Some((total - idle, total))
+    Some((total.saturating_sub(idle), total))
 }
 
 fn watch_cpu() {
@@ -94,7 +94,7 @@ fn watch_cpu() {
         let now = read();
         if let (Some((b0, t0)), Some((b1, t1))) = (last, now) {
             if t1 > t0 {
-                CPU.store(((b1 - b0) * 1000 / (t1 - t0)) as u32, Relaxed);
+                CPU.store((b1.saturating_sub(b0) * 1000 / (t1 - t0)).min(1000) as u32, Relaxed);
             }
         }
         last = now;

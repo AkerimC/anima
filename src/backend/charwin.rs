@@ -36,9 +36,11 @@ pub const APP_ID: &str = "anima-character";
 const HIDDEN_EVERY: u64 = 6;
 
 struct WsWindow {
+    // Declare `gl_surface` before `window` so Rust drops the EGL surface while
+    // `wl_surface` is still alive (`libwayland-egl` UAF prevention).
+    gl_surface: Option<Surface<WindowSurface>>,
     window: Window,
     configured: bool,
-    gl_surface: Option<Surface<WindowSurface>>,
     /// damage not yet presented, output pixels relative to this window
     pending: Vec<[f32; 4]>,
     /// input region last set (logical, window coordinates)
@@ -229,6 +231,16 @@ impl WorkspaceWindows {
         }
         self.prev = rects.to_vec();
     }
+
+    pub fn destroy(&mut self, gl: &glow::Context) {
+        if let Some(old) = self.strip.take() {
+            unsafe {
+                gl.delete_framebuffer(old.fbo);
+                gl.delete_texture(old.tex);
+            }
+        }
+        self.list.clear();
+    }
 }
 
 fn swap_with_damage(surface: &Surface<WindowSurface>, ctx: &PossiblyCurrentContext, damage: &[Rect]) {
@@ -291,12 +303,21 @@ fn create_strip(gl: &glow::Context, size: (i32, i32)) -> Option<Strip> {
         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
         gl.tex_storage_2d(glow::TEXTURE_2D, 1, glow::RGBA8, size.0, size.1);
         gl.bind_texture(glow::TEXTURE_2D, None);
-        let fbo = gl.create_framebuffer().ok()?;
+        let Ok(fbo) = gl.create_framebuffer() else {
+            gl.delete_texture(tex);
+            return None;
+        };
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
         gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(tex), 0);
         let ok = gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
         gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-        ok.then_some(Strip { fbo, tex, size })
+        if ok {
+            Some(Strip { fbo, tex, size })
+        } else {
+            gl.delete_framebuffer(fbo);
+            gl.delete_texture(tex);
+            None
+        }
     }
 }
 

@@ -68,6 +68,12 @@ impl Canvas {
                 0,
             );
             let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+            if status == glow::FRAMEBUFFER_COMPLETE {
+                gl.disable(glow::SCISSOR_TEST);
+                gl.disable(glow::BLEND);
+                gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+            }
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             Ok((tex, fbo, status))
         }
@@ -669,13 +675,47 @@ vec4 we_max(float a, vec4 b) { return max(vec4(a), b); }
 
 // HLSL's smoothstep with equal edges behaves like a step (saturate(inf));
 // GLSL leaves it undefined, which breaks audio `bounds` like "0.6 0.6".
-float we_smoothstep(float a, float b, float x) { return a == b ? step(a, x) : smoothstep(a, b, x); }
-vec2 we_smoothstep(float a, float b, vec2 x) { return a == b ? step(vec2(a), x) : smoothstep(a, b, x); }
-vec3 we_smoothstep(float a, float b, vec3 x) { return a == b ? step(vec3(a), x) : smoothstep(a, b, x); }
-vec4 we_smoothstep(float a, float b, vec4 x) { return a == b ? step(vec4(a), x) : smoothstep(a, b, x); }
-vec2 we_smoothstep(vec2 a, vec2 b, vec2 x) { return mix(step(a, x), smoothstep(a, b, x), vec2(notEqual(a, b))); }
-vec3 we_smoothstep(vec3 a, vec3 b, vec3 x) { return mix(step(a, x), smoothstep(a, b, x), vec3(notEqual(a, b))); }
-vec4 we_smoothstep(vec4 a, vec4 b, vec4 x) { return mix(step(a, x), smoothstep(a, b, x), vec4(notEqual(a, b))); }
+float we_smoothstep(float a, float b, float x) {
+    if (a == b) return step(a, x);
+    float t = clamp((x - a) / (b - a), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+vec2 we_smoothstep(float a, float b, vec2 x) {
+    if (a == b) return step(vec2(a), x);
+    vec2 t = clamp((x - a) / (b - a), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+vec3 we_smoothstep(float a, float b, vec3 x) {
+    if (a == b) return step(vec3(a), x);
+    vec3 t = clamp((x - a) / (b - a), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+vec4 we_smoothstep(float a, float b, vec4 x) {
+    if (a == b) return step(vec4(a), x);
+    vec4 t = clamp((x - a) / (b - a), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+vec2 we_smoothstep(vec2 a, vec2 b, vec2 x) {
+    vec2 eq = step(a, x);
+    vec2 neq = vec2(notEqual(a, b));
+    vec2 d = mix(vec2(1.0), b - a, neq);
+    vec2 t = clamp((x - a) / d, 0.0, 1.0);
+    return mix(eq, t * t * (3.0 - 2.0 * t), neq);
+}
+vec3 we_smoothstep(vec3 a, vec3 b, vec3 x) {
+    vec3 eq = step(a, x);
+    vec3 neq = vec3(notEqual(a, b));
+    vec3 d = mix(vec3(1.0), b - a, neq);
+    vec3 t = clamp((x - a) / d, 0.0, 1.0);
+    return mix(eq, t * t * (3.0 - 2.0 * t), neq);
+}
+vec4 we_smoothstep(vec4 a, vec4 b, vec4 x) {
+    vec4 eq = step(a, x);
+    vec4 neq = vec4(notEqual(a, b));
+    vec4 d = mix(vec4(1.0), b - a, neq);
+    vec4 t = clamp((x - a) / d, 0.0, 1.0);
+    return mix(eq, t * t * (3.0 - 2.0 * t), neq);
+}
 #define smoothstep(a, b, x) we_smoothstep(a, b, x)
 
 vec4 mmul(vec4 v, mat4 m) { return m * v; }
@@ -4387,6 +4427,8 @@ struct CompiledProgram {
     vao: glow::VertexArray,
     vbo: glow::Buffer,
     blending: BlendMode,
+    has_mvp: bool,
+    quad_dims: (i32, i32),
 }
 
 unsafe impl Send for CompiledProgram {}
@@ -4522,7 +4564,18 @@ impl CompiledProgram {
                 gl.vertex_attrib_pointer_f32(uv, 2, glow::FLOAT, false, stride, 12);
             }
             gl.bind_vertex_array(None);
-            Ok(Self { prog, uniforms: all, vao, vbo, blending })
+            let has_mvp = gl
+                .get_uniform_location(prog.id, "g_ModelViewProjectionMatrix")
+                .is_some();
+            Ok(Self {
+                prog,
+                uniforms: all,
+                vao,
+                vbo,
+                blending,
+                has_mvp,
+                quad_dims: (0, 0),
+            })
         }
     }
 }
@@ -4538,42 +4591,74 @@ fn filter_active_lines(src: &str, combos: &[(String, i32)]) -> String {
             .map(|(_, v)| *v)
             .unwrap_or(0)
     };
-    fn eval_atom(expr: &str, lookup: &dyn Fn(&str) -> i32) -> i32 {
-        let e = expr.trim().trim_start_matches('(').trim_end_matches(')').trim();
-        if let Some(rest) = e.strip_prefix('!') {
-            return if eval_atom(rest, lookup) == 0 { 1 } else { 0 };
+    fn strip_outer_parens(mut s: &str) -> &str {
+        loop {
+            s = s.trim();
+            if !(s.starts_with('(') && s.ends_with(')')) {
+                return s;
+            }
+            let mut depth = 0i32;
+            let mut wraps_all = true;
+            for (idx, b) in s.bytes().enumerate() {
+                match b {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 && idx + 1 < s.len() {
+                            wraps_all = false;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if wraps_all && depth == 0 {
+                s = &s[1..s.len() - 1];
+            } else {
+                return s;
+            }
         }
+    }
+    fn eval_atom(expr: &str, lookup: &dyn Fn(&str) -> i32) -> i32 {
+        let e = strip_outer_parens(expr);
+        if let Some(rest) = e.strip_prefix('!') {
+            return i32::from(eval_atom(rest, lookup) == 0);
+        }
+        if let Some(rest) = e.strip_prefix("defined") {
+            let after = rest.trim_start();
+            if let Some(inner) = after.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+                return i32::from(lookup(inner.trim()) != 0);
+            }
+            if (rest.starts_with(char::is_whitespace) || rest.starts_with('('))
+                && !after.is_empty()
+                && after.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return i32::from(lookup(after) != 0);
+            }
+        }
+        let operand = |s: &str| -> i32 {
+            let s = strip_outer_parens(s);
+            s.parse::<i32>().unwrap_or_else(|_| lookup(s))
+        };
         if let Some((a, b)) = e.split_once("==") {
-            let va = a.trim().parse::<i32>().unwrap_or_else(|_| lookup(a.trim()));
-            let vb = b.trim().parse::<i32>().unwrap_or_else(|_| lookup(b.trim()));
-            return i32::from(va == vb);
+            return i32::from(operand(a) == operand(b));
         }
         if let Some((a, b)) = e.split_once("!=") {
-            let va = a.trim().parse::<i32>().unwrap_or_else(|_| lookup(a.trim()));
-            let vb = b.trim().parse::<i32>().unwrap_or_else(|_| lookup(b.trim()));
-            return i32::from(va != vb);
+            return i32::from(operand(a) != operand(b));
         }
         if let Some((a, b)) = e.split_once(">=") {
-            let va = a.trim().parse::<i32>().unwrap_or_else(|_| lookup(a.trim()));
-            let vb = b.trim().parse::<i32>().unwrap_or_else(|_| lookup(b.trim()));
-            return i32::from(va >= vb);
+            return i32::from(operand(a) >= operand(b));
         }
         if let Some((a, b)) = e.split_once("<=") {
-            let va = a.trim().parse::<i32>().unwrap_or_else(|_| lookup(a.trim()));
-            let vb = b.trim().parse::<i32>().unwrap_or_else(|_| lookup(b.trim()));
-            return i32::from(va <= vb);
+            return i32::from(operand(a) <= operand(b));
         }
         if let Some((a, b)) = e.split_once('>') {
-            let va = a.trim().parse::<i32>().unwrap_or_else(|_| lookup(a.trim()));
-            let vb = b.trim().parse::<i32>().unwrap_or_else(|_| lookup(b.trim()));
-            return i32::from(va > vb);
+            return i32::from(operand(a) > operand(b));
         }
         if let Some((a, b)) = e.split_once('<') {
-            let va = a.trim().parse::<i32>().unwrap_or_else(|_| lookup(a.trim()));
-            let vb = b.trim().parse::<i32>().unwrap_or_else(|_| lookup(b.trim()));
-            return i32::from(va < vb);
+            return i32::from(operand(a) < operand(b));
         }
-        e.parse::<i32>().unwrap_or_else(|_| lookup(e))
+        operand(e)
     }
     fn eval_cond(expr: &str, lookup: &dyn Fn(&str) -> i32) -> bool {
         let clean = expr.split("//").next().unwrap_or(expr).trim();
@@ -4879,6 +4964,8 @@ pub struct EffectContext<'a> {
     pub projection_inverse: [f32; 16],
     pub composites: &'a HashMap<i64, Canvas>,
     pub self_id: Option<i64>,
+    pub self_a: Option<(glow::Texture, u32, u32)>,
+    pub self_b: Option<(glow::Texture, u32, u32)>,
     pub dependencies: &'a [i64],
     pub props: &'a HashMap<String, Value>,
     pub media_thumbnail: Option<(glow::Texture, u32, u32)>,
@@ -5294,7 +5381,8 @@ impl EffectInstance {
     }
 
     fn ensure_targets(&mut self, gl: &glow::Context, w: i32, h: i32) -> Result<()> {
-        if self.dims == (w, h) && self.named.contains_key("__step") {
+        let needs_step = self.passes.iter().filter(|p| p.target.is_none()).count() > 1;
+        if self.dims == (w, h) && (!needs_step || self.named.contains_key("__step")) {
             return Ok(());
         }
         self.dims = (w, h);
@@ -5320,7 +5408,9 @@ impl EffectInstance {
                 }
             }
         }
-        self.named.insert("__step".to_string(), Canvas::new(gl, w, h)?);
+        if needs_step {
+            self.named.insert("__step".to_string(), Canvas::new(gl, w, h)?);
+        }
         Ok(())
     }
 
@@ -5376,13 +5466,15 @@ impl EffectInstance {
             };
             let Some(fbo) = fbo else { continue };
 
+            let is_additive =
+                pass.program.as_ref().map(|p| p.blending) == Some(BlendMode::Additive);
             unsafe {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
                 gl.viewport(0, 0, tw, th);
                 gl.disable(glow::DEPTH_TEST);
                 gl.clear_color(0.0, 0.0, 0.0, 0.0);
                 gl.clear(glow::COLOR_BUFFER_BIT);
-                if pass.program.as_ref().map(|p| p.blending) == Some(BlendMode::Additive) {
+                if is_additive {
                     gl.enable(glow::BLEND);
                     gl.blend_func(glow::SRC_ALPHA, glow::ONE);
                 } else {
@@ -5394,11 +5486,8 @@ impl EffectInstance {
             program.prog.bind(gl);
             let hw = (tw.max(1) as f32) * 0.5;
             let hh = (th.max(1) as f32) * 0.5;
-            let has_mvp = unsafe {
-                gl.get_uniform_location(program.prog.id, "g_ModelViewProjectionMatrix")
-            }
-            .is_some();
-            if has_mvp {
+            let has_mvp = program.has_mvp;
+            if has_mvp && program.quad_dims != (tw, th) {
                 let quad: [f32; 20] = [
                     -hw, -hh, 0.0, 0.0, 0.0,
                      hw, -hh, 0.0, 1.0, 0.0,
@@ -5410,6 +5499,7 @@ impl EffectInstance {
                     gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytemuck_cast(&quad));
                     gl.bind_buffer(glow::ARRAY_BUFFER, None);
                 }
+                program.quad_dims = (tw, th);
             }
             let mvp = if has_mvp {
                 [
@@ -5452,22 +5542,36 @@ impl EffectInstance {
                             Some(t)
                         } else if let Some(path) = pass.textures.get(slot).and_then(|t| t.as_deref()) {
                             if let Some(rest) = path.strip_prefix("_rt_imageLayerComposite_") {
-                                let id_str = rest.split('_').next().unwrap_or("");
+                                let mut parts = rest.split('_');
+                                let id_str = parts.next().unwrap_or("");
+                                let suffix = parts.next().unwrap_or("");
                                 let parsed_id = id_str.parse::<i64>().ok();
-                                let from_comp = parsed_id
-                                    .and_then(|id| ctx.composites.get(&id))
-                                    .or_else(|| {
-                                        ctx.dependencies
-                                            .get(slot)
-                                            .and_then(|id| ctx.composites.get(id))
-                                    })
-                                    .map(|c| (c.tex, c.w as u32, c.h as u32));
-                                if from_comp.is_some() {
-                                    from_comp
-                                } else if parsed_id.is_some() && parsed_id == ctx.self_id {
-                                    Some((input.tex, input.w as u32, input.h as u32))
+                                if parsed_id.is_some() && parsed_id == ctx.self_id {
+                                    let wanted = if suffix.eq_ignore_ascii_case("b") {
+                                        ctx.self_b
+                                    } else {
+                                        ctx.self_a
+                                    }
+                                    .or(Some((input.tex, input.w as u32, input.h as u32)));
+                                    let is_active_rt =
+                                        wanted.is_some() && wanted.map(|t| t.0) == target_tex.map(|t| t.0);
+                                    if is_active_rt {
+                                        // In Wallpaper Engine (D3D11), OMSetRenderTargets unbinds
+                                        // any SRV equal to the active RTV, so HLSL reads (0,0,0,0).
+                                        cache.get(gl, pkg, "util/transparent")
+                                    } else {
+                                        wanted
+                                    }
                                 } else {
-                                    Some(prev_source)
+                                    let from_comp = parsed_id
+                                        .and_then(|id| ctx.composites.get(&id))
+                                        .or_else(|| {
+                                            ctx.dependencies
+                                                .get(slot)
+                                                .and_then(|id| ctx.composites.get(id))
+                                        })
+                                        .map(|c| (c.tex, c.w as u32, c.h as u32));
+                                    from_comp.or(Some(prev_source))
                                 }
                             } else {
                                 cache.get(gl, pkg, path)
@@ -5492,12 +5596,19 @@ impl EffectInstance {
                     }
                 });
                 if let Some((tex, w, h)) = tex {
-                    unsafe {
+                    textures.insert(slot, (tex, w, h));
+                }
+            }
+            // Bind all sampler slots only AFTER all `cache.get` uploads complete,
+            // because `create_texture_ex` unbinds TEXTURE_2D on the active unit.
+            unsafe {
+                for slot in 0..8usize {
+                    if let Some(&(tex, _, _)) = textures.get(&slot) {
                         gl.active_texture(glow::TEXTURE0 + slot as u32);
                         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
                     }
-                    textures.insert(slot, (tex, w, h));
                 }
+                gl.active_texture(glow::TEXTURE0);
             }
 
             for spec in &program.uniforms {
@@ -5653,7 +5764,25 @@ impl EffectInstance {
                 {
                     script_val
                 } else if let Some(track) = lookup_uniform_map(spec, &pass.anim_constants) {
-                    track.eval_value()
+                    if track.relative {
+                        let base_val = lookup_uniform_map(spec, &pass.constants)
+                            .and_then(|v| v.get("value"))
+                            .cloned()
+                            .or_else(|| spec.default.clone())
+                            .unwrap_or(Value::Null);
+                        let b = json_vec(&base_val, 4);
+                        let d = track.eval();
+                        if matches!(
+                            spec.kind,
+                            UniformKind::Float | UniformKind::Int | UniformKind::Bool
+                        ) {
+                            serde_json::json!(b[0] + d[0])
+                        } else {
+                            serde_json::json!([b[0] + d[0], b[1] + d[1], b[2] + d[2], b[3] + d[3]])
+                        }
+                    } else {
+                        track.eval_value()
+                    }
                 } else if let Some(raw_value) = lookup_uniform_map(spec, &pass.constants)
                     .cloned()
                     .or_else(|| spec.default.clone())
@@ -5678,6 +5807,11 @@ impl EffectInstance {
         }
 
         unsafe {
+            for slot in 0..8u32 {
+                gl.active_texture(glow::TEXTURE0 + slot);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+            }
+            gl.active_texture(glow::TEXTURE0);
             gl.disable(glow::BLEND);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         }
@@ -6054,23 +6188,33 @@ fn json_vec(v: &Value, n: usize) -> Vec<f32> {
     let mut out = vec![0.0; n];
     match v {
         Value::String(s) => {
-            for (i, p) in s
+            let vals: Vec<f32> = s
                 .split(|c: char| c.is_whitespace() || c == ',')
                 .filter(|p| !p.is_empty())
-                .take(n)
-                .enumerate()
-            {
-                out[i] = p.parse().unwrap_or(0.0);
+                .filter_map(|p| p.parse::<f32>().ok())
+                .collect();
+            if vals.len() == 1 {
+                out.fill(vals[0]);
+            } else {
+                for (dst, src) in out.iter_mut().zip(vals) {
+                    *dst = src;
+                }
             }
         }
         Value::Array(a) => {
-            for (i, item) in a.iter().take(n).enumerate() {
-                out[i] = json_f32(item).unwrap_or(0.0);
+            if a.len() == 1 {
+                if let Some(f) = json_f32(&a[0]) {
+                    out.fill(f);
+                }
+            } else {
+                for (i, item) in a.iter().take(n).enumerate() {
+                    out[i] = json_f32(item).unwrap_or(0.0);
+                }
             }
         }
         other => {
             if let Some(f) = json_f32(other) {
-                out[0] = f;
+                out.fill(f);
             }
         }
     }
@@ -6606,5 +6750,38 @@ void main() {
             Some(UniformKind::Sampler)
         );
         assert_eq!(uniform_kind_from_gl(0xFFFF, 1), None);
+    }
+
+    #[test]
+    fn filter_active_lines_evaluates_defined_expressions() {
+        let src = "\
+#if defined(FOO) && BAR == 1
+uniform float g_Both;
+#endif
+#if !defined(FOO)
+uniform float g_NotFoo;
+#endif
+#if (defined(BAZ))
+uniform float g_Baz;
+#endif";
+        let combos = vec![("FOO".to_string(), 1), ("BAR".to_string(), 1)];
+        let active = filter_active_lines(src, &combos);
+        assert!(active.contains("g_Both"), "got:\n{active}");
+        assert!(!active.contains("g_NotFoo"), "got:\n{active}");
+        assert!(!active.contains("g_Baz"), "got:\n{active}");
+    }
+
+    #[test]
+    fn json_vec_broadcasts_scalars_and_single_element_strings() {
+        assert_eq!(json_vec(&serde_json::json!(2.0), 2), vec![2.0, 2.0]);
+        assert_eq!(json_vec(&serde_json::json!("0.5"), 3), vec![0.5, 0.5, 0.5]);
+        assert_eq!(json_vec(&serde_json::json!([3.0]), 3), vec![3.0, 3.0, 3.0]);
+        assert_eq!(json_vec(&serde_json::json!("1 2"), 3), vec![1.0, 2.0, 0.0]);
+    }
+
+    #[test]
+    fn prelude_smoothstep_uses_hermite_interpolation_without_edge_order_ub() {
+        assert!(PRELUDE.contains("float t = clamp((x - a) / (b - a), 0.0, 1.0);"));
+        assert!(!PRELUDE.contains(": smoothstep(a, b, x)"));
     }
 }

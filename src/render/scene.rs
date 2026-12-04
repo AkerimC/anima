@@ -90,6 +90,7 @@ uniform sampler2D u_tex;
 uniform sampler2D u_normal_tex;
 uniform vec4 u_color;
 uniform float u_brightness;
+uniform int u_premul;
 uniform int u_lit;
 uniform vec3 u_ambient;
 uniform vec3 u_skylight;
@@ -152,6 +153,9 @@ void main() {
         }
         c.rgb = lit;
     }
+    if (u_premul != 0) {
+        c.rgb *= c.a;
+    }
     fragColor = c;
 }
 "#;
@@ -159,6 +163,7 @@ void main() {
 const PUPPET_VS: &str = r#"#version 300 es
 layout(location = 0) in vec2 a_pos;
 layout(location = 1) in vec2 a_uv;
+layout(location = 2) in float a_alpha;
 uniform vec2 u_min;
 uniform vec2 u_canvas;
 uniform vec2 u_origin;
@@ -169,14 +174,122 @@ uniform vec2 u_world_ax;
 uniform vec2 u_world_ay;
 out vec2 v_uv;
 out vec2 v_world;
+out float v_alpha;
+out vec2 v_screen_uv;
 void main() {
     // Puppet vertices are corrected to a y-up local space when parsed.
     vec2 world = u_origin + a_pos.x * u_axis_x + a_pos.y * u_axis_y;
     v_world = u_world_origin + a_pos.x * u_world_ax + a_pos.y * u_world_ay;
     vec2 local = world - u_min;
-    gl_Position = vec4(local.x / u_canvas.x * 2.0 - 1.0,
-                       1.0 - local.y / u_canvas.y * 2.0, 0.0, 1.0);
+    vec2 ndc = vec2(local.x / u_canvas.x * 2.0 - 1.0,
+                    1.0 - local.y / u_canvas.y * 2.0);
+    gl_Position = vec4(ndc, 0.0, 1.0);
     v_uv = a_uv;
+    v_alpha = a_alpha;
+    v_screen_uv = ndc * 0.5 + 0.5;
+}
+"#;
+
+const PUPPET_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 v_uv;
+in vec2 v_world;
+in float v_alpha;
+in vec2 v_screen_uv;
+uniform sampler2D u_tex;
+uniform sampler2D u_normal_tex;
+uniform sampler2D u_clip_tex;
+uniform int u_clip_mode;
+uniform vec4 u_color;
+uniform float u_brightness;
+uniform int u_premul;
+uniform int u_lit;
+uniform vec3 u_ambient;
+uniform vec3 u_skylight;
+uniform vec4 u_mat_pbr; // x=roughness, y=metallic, z=has_normal, w=layer_z
+uniform vec3 u_spec_tint;
+uniform int u_light_count;
+uniform vec4 u_light_pos_type[12]; // xyz=pos, w=kind (0=point, 1=dir, 2=spot)
+uniform vec4 u_light_dir_inner[12]; // xyz=dir, w=inner_cos
+uniform vec4 u_light_col_int[12];  // rgb=color, w=intensity
+uniform vec4 u_light_params[12];   // x=radius, y=exponent, z=outer_cos, w=unused
+out vec4 fragColor;
+void main() {
+    vec4 c = texture(u_tex, v_uv);
+    c.rgb *= u_color.rgb * u_brightness;
+    c.a *= u_color.a * v_alpha;
+    if (u_clip_mode != 0) {
+        float clip_mask = texture(u_clip_tex, v_screen_uv).r;
+        c.a *= (u_clip_mode == 2) ? (1.0 - clip_mask) : clip_mask;
+    }
+    if (u_lit != 0) {
+        vec3 N = vec3(0.0, 0.0, 1.0);
+        if (u_mat_pbr.z > 0.5) {
+            N = normalize(texture(u_normal_tex, v_uv).rgb * 2.0 - 1.0);
+        }
+        vec3 albedo = c.rgb;
+        vec3 lit = albedo * mix(u_ambient, u_skylight, N.y * 0.5 + 0.5);
+        vec3 frag_pos = vec3(v_world, u_mat_pbr.w);
+        vec3 V = vec3(0.0, 0.0, 1.0);
+        float roughness = clamp(u_mat_pbr.x, 0.02, 1.0);
+        float metallic = clamp(u_mat_pbr.y, 0.0, 1.0);
+        float shininess = mix(128.0, 4.0, roughness);
+        for (int i = 0; i < 12; i++) {
+            if (i >= u_light_count) {
+                break;
+            }
+            vec4 pos_t = u_light_pos_type[i];
+            vec4 dir_in = u_light_dir_inner[i];
+            vec4 col_int = u_light_col_int[i];
+            vec4 par = u_light_params[i];
+            vec3 L;
+            float atten = 1.0;
+            if (pos_t.w < 0.5) {
+                vec3 to_l = pos_t.xyz - frag_pos;
+                float dist = length(to_l);
+                L = to_l / max(dist, 1e-4);
+                atten = pow(clamp(1.0 - dist / max(par.x, 1.0), 0.0, 1.0), max(par.y, 0.1));
+            } else if (pos_t.w < 1.5) {
+                L = normalize(-dir_in.xyz);
+            } else {
+                vec3 to_l = pos_t.xyz - frag_pos;
+                float dist = length(to_l);
+                L = to_l / max(dist, 1e-4);
+                vec3 ldir = normalize(dir_in.xyz);
+                float spot = smoothstep(par.z, dir_in.w, dot(-L, ldir));
+                atten = pow(clamp(1.0 - dist / max(par.x, 1.0), 0.0, 1.0), max(par.y, 0.1)) * spot;
+            }
+            float ndl = max(dot(N, L), 0.0);
+            vec3 H = normalize(L + V);
+            float spec = pow(max(dot(N, H), 0.0), shininess) * (1.0 - roughness * 0.75);
+            vec3 radiance = col_int.rgb * (col_int.w / 3.14159265) * atten;
+            vec3 diff_col = albedo * (1.0 - metallic);
+            vec3 spec_col = mix(vec3(0.04) * u_spec_tint, albedo, metallic);
+            lit += (diff_col + spec_col * spec) * radiance * ndl;
+        }
+        c.rgb = lit;
+    }
+    if (u_premul != 0) {
+        c.rgb *= c.a;
+    }
+    fragColor = c;
+}
+"#;
+
+const PUPPET_CLIP_MASK_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 v_uv;
+in float v_alpha;
+uniform sampler2D u_tex;
+uniform sampler2D u_mask;
+out vec4 fragColor;
+void main() {
+    float albedo_a = texture(u_tex, v_uv).a;
+    float a2 = albedo_a * albedo_a;
+    float mask = texture(u_mask, v_uv).r;
+    float a = mix(a2 * a2, albedo_a, mask) * v_alpha;
+    float r = mask * a;
+    fragColor = vec4(r, 0.0, 0.0, a);
 }
 "#;
 
@@ -201,9 +314,14 @@ const COMPOSITE_FS: &str = r#"#version 300 es
 precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_tex;
+uniform int u_premul;
 out vec4 fragColor;
 void main() {
-    fragColor = texture(u_tex, v_uv);
+    vec4 c = texture(u_tex, v_uv);
+    if (u_premul != 0) {
+        c.rgb *= c.a;
+    }
+    fragColor = c;
 }
 "#;
 
@@ -1574,6 +1692,7 @@ enum ObjectKind {
         anim_layers: Vec<PuppetAnimLayer>,
         anim_meta: Vec<PuppetLayerMeta>,
         texture: glow::Texture,
+        clip_masks: Vec<glow::Texture>,
         tex_size: [u32; 2],
         bounds: ([f32; 2], [f32; 2]),
     },
@@ -2255,9 +2374,9 @@ impl CanvasPool {
         if let Some(idx) = self
             .free
             .iter()
-            .position(|c| c.w == w && c.h == h)
+            .rposition(|c| c.w == w && c.h == h)
         {
-            let c = self.free.swap_remove(idx);
+            let c = self.free.remove(idx);
             unsafe {
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(c.fbo));
                 gl.viewport(0, 0, w, h);
@@ -2271,13 +2390,15 @@ impl CanvasPool {
     }
 
     fn put(&mut self, gl: &glow::Context, canvas: Canvas) {
-        // Keep a small working set of canvases; delete anything beyond it so
-        // scenes with many distinct effect sizes do not leak GPU memory.
-        if self.free.len() < 16 {
-            self.free.push(canvas);
-        } else {
-            canvas.destroy(gl);
+        // Keep a bounded MRU working set of canvases; evict the oldest unused
+        // entry when full so scenes with many distinct sizes do not churn GPU
+        // allocations every frame or leak GPU memory.
+        const MAX_FREE_CANVASES: usize = 32;
+        if self.free.len() >= MAX_FREE_CANVASES {
+            let old = self.free.remove(0);
+            old.destroy(gl);
         }
+        self.free.push(canvas);
     }
 
     fn clear(&mut self, gl: &glow::Context) {
@@ -2432,6 +2553,7 @@ pub struct SceneDiagnostics {
 pub struct SceneRenderer {
     content_prog: Program,
     puppet_prog: Program,
+    puppet_clip_prog: Program,
     composite_prog: Program,
     blend_prog: Program,
     copy_prog: Program,
@@ -2543,6 +2665,7 @@ pub struct SceneRenderer {
 
     width: i32,
     height: i32,
+    render_scale: f32,
     paused: bool,
     title: String,
 }
@@ -2916,7 +3039,8 @@ impl SceneRenderer {
             log::info!("scene load: package {:.0} ms", started.elapsed().as_secs_f32() * 1000.0);
         }
         let content_prog = Program::new(gl, CONTENT_VS, CONTENT_FS)?;
-        let puppet_prog = Program::new(gl, PUPPET_VS, CONTENT_FS)?;
+        let puppet_prog = Program::new(gl, PUPPET_VS, PUPPET_FS)?;
+        let puppet_clip_prog = Program::new(gl, PUPPET_VS, PUPPET_CLIP_MASK_FS)?;
         let composite_prog = Program::new(gl, COMPOSITE_VS, COMPOSITE_FS)?;
         let blend_prog = Program::new(gl, BLEND_VS, BLEND_FS)?;
         let copy_prog = Program::new(gl, COPY_VS, COPY_FS)?;
@@ -2932,6 +3056,7 @@ impl SceneRenderer {
         let mut this = Self {
             content_prog,
             puppet_prog,
+            puppet_clip_prog,
             composite_prog,
             blend_prog,
             copy_prog,
@@ -3020,6 +3145,7 @@ impl SceneRenderer {
             pkg: PackageFs::default(),
             width,
             height,
+            render_scale: 1.0,
             paused: false,
             title: entry
                 .file_name()
@@ -3236,14 +3362,19 @@ impl SceneRenderer {
         let mut raws = Vec::with_capacity(objects.len());
         let mut referenced_composites = std::collections::HashSet::new();
         for obj in &objects {
+            let own_id = obj
+                .get("id")
+                .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
             if let Some(deps) = obj.get("dependencies").and_then(|d| d.as_array()) {
                 for d in deps {
                     if let Some(id) = d.as_i64() {
-                        referenced_composites.insert(id);
+                        if Some(id) != own_id {
+                            referenced_composites.insert(id);
+                        }
                     }
                 }
             }
-            collect_composite_refs(obj, &mut referenced_composites);
+            collect_composite_refs(obj, own_id, &mut referenced_composites);
 
             let parent = obj
                 .get("parent")
@@ -3788,11 +3919,10 @@ impl SceneRenderer {
             }
             if lower.contains("util/projectlayer") || lower.contains("util/composelayer") {
                 let effects = load_effects(gl, pkg, obj, &self.properties, now, &mut shader_failures);
-                let default_copy_bg = lower.contains("util/projectlayer");
                 let copy_background = obj
                     .get("copybackground")
                     .and_then(value_bool)
-                    .unwrap_or(default_copy_bg);
+                    .unwrap_or(true);
                 if effects.is_empty() && !capture_composite {
                     continue;
                 }
@@ -4095,6 +4225,22 @@ impl SceneRenderer {
                             if parsed.has_animations() {
                                 parsed.vertices = parsed.evaluate_vertices(0.0, &anim_layers);
                             }
+                            let clip_masks = if parsed.clippings.is_empty() {
+                                Vec::new()
+                            } else {
+                                let white_fallback =
+                                    self.textures.get(gl, pkg, "util/white").map(|(t, _, _)| t);
+                                parsed
+                                    .clippings
+                                    .iter()
+                                    .filter_map(|c| {
+                                        self.textures
+                                            .get(gl, pkg, &c.mask_path)
+                                            .map(|(t, _, _)| t)
+                                            .or(white_fallback)
+                                    })
+                                    .collect()
+                            };
                             match Mesh::new(gl, &parsed) {
                                 Ok(mesh) => ObjectKind::Puppet {
                                     mesh,
@@ -4103,6 +4249,7 @@ impl SceneRenderer {
                                     anim_layers,
                                     anim_meta,
                                     texture,
+                                    clip_masks,
                                     tex_size: [tex_w, tex_h],
                                 },
                                 Err(err) => {
@@ -4683,6 +4830,21 @@ impl SceneRenderer {
             spawn_anchors,
             &mut self.instance_scratch,
         );
+        if std::env::var_os("ANIMA_TRACE_SCENE").is_some()
+            && !self.instance_scratch.is_empty()
+        {
+            let n = self.instance_scratch.len() / 14;
+            let (mut x0, mut x1, mut y0, mut y1) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+            let mut s0 = 0.0f32;
+            for i in 0..n {
+                let x = self.instance_scratch[i * 14];
+                let y = self.instance_scratch[i * 14 + 1];
+                x0 = x0.min(x); x1 = x1.max(x);
+                y0 = y0.min(y); y1 = y1.max(y);
+                if i == 0 { s0 = self.instance_scratch[i * 14 + 2].hypot(self.instance_scratch[i * 14 + 3]); }
+            }
+            log::info!("emitter {idx}: n={n} x=[{x0:.0},{x1:.0}] y=[{y0:.0},{y1:.0}] r~{s0:.0} blend={:?}", emitter.blend);
+        }
 
         if !self.instance_scratch.is_empty() {
             unsafe {
@@ -7156,11 +7318,18 @@ impl SceneRenderer {
         )
     }
 
+    pub fn set_render_scale(&mut self, scale: f32) {
+        if scale.is_finite() {
+            self.render_scale = scale.clamp(0.25, 1.0);
+        }
+    }
+
     fn ensure_scene(&mut self, gl: &glow::Context) -> Result<()> {
         let (uv_scale, _) =
             cover_uv_with_zoom(self.ortho_size, [self.width, self.height], self.camera_zoom);
-        let w = ((self.width.max(1) as f32 / uv_scale[0]).round() as i32).clamp(1, 4096);
-        let h = ((self.height.max(1) as f32 / uv_scale[1]).round() as i32).clamp(1, 4096);
+        let scale = self.render_scale.clamp(0.25, 1.0);
+        let w = ((self.width.max(1) as f32 * scale / uv_scale[0]).round() as i32).clamp(1, 4096);
+        let h = ((self.height.max(1) as f32 * scale / uv_scale[1]).round() as i32).clamp(1, 4096);
         let want_hdr = self.bloom.hdr && self.hdr_supported;
         let recreate = match &self.scene {
             Some(c) => c.w != w || c.h != h || c.hdr != want_hdr,
@@ -7783,20 +7952,21 @@ impl SceneRenderer {
                     let ambient = self.ambient_color;
                     let skylight = self.skylight_color;
                     let p = &mut self.puppet_prog;
-                    p.bind(gl);
-                    p.set_vec2(gl, "u_min", canvas_min[0], canvas_min[1]);
-                    p.set_vec2(gl, "u_canvas", canvas_size[0], canvas_size[1]);
-                    p.set_vec2(gl, "u_origin", transform.tx, transform.ty);
-                    p.set_vec2(gl, "u_axis_x", transform.a, transform.b);
-                    p.set_vec2(gl, "u_axis_y", transform.c, transform.d);
-                    p.set_vec2(gl, "u_world_origin", world_transform.tx, world_transform.ty);
-                    p.set_vec2(gl, "u_world_ax", world_transform.a, world_transform.b);
-                    p.set_vec2(gl, "u_world_ay", world_transform.c, world_transform.d);
-                    p.set_vec4(gl, "u_color", info.color);
-                    p.set_f32(gl, "u_brightness", info.brightness);
-                    p.set_i32(gl, "u_premul", i32::from(info.premul));
-                    p.set_i32(gl, "u_tex", 0);
-                    upload_lighting_uniforms(gl, p, lighting, layer_z, lights, ambient, skylight);
+                    bind_puppet_pass(
+                        gl,
+                        p,
+                        canvas_min,
+                        canvas_size,
+                        transform,
+                        world_transform,
+                        info,
+                        lighting,
+                        layer_z,
+                        lights,
+                        ambient,
+                        skylight,
+                        0,
+                    );
                     gl.active_texture(glow::TEXTURE0);
                     gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                     gl.bind_vertex_array(Some(vao));
@@ -7827,6 +7997,187 @@ impl SceneRenderer {
                 }
             }
         }
+    }
+
+    /// Render a clipped puppet in strict submesh draw order, updating an offscreen
+    /// R-channel mask canvas whenever a clipping target submesh switches masks.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_puppet_clipped(
+        &mut self,
+        gl: &glow::Context,
+        obj_idx: usize,
+        texture: glow::Texture,
+        target_fbo: glow::Framebuffer,
+        target_w: i32,
+        target_h: i32,
+        target_blend: LayerBlend,
+        info: &DrawInfo,
+        transform: Affine,
+        layer_z: f32,
+        lighting: Option<LayerLighting>,
+        canvas_min: [f32; 2],
+        canvas_size: [f32; 2],
+    ) -> Result<()> {
+        let ObjectKind::Puppet {
+            mesh,
+            mdl,
+            clip_masks,
+            ..
+        } = &self.objects[obj_idx].kind
+        else {
+            return Ok(());
+        };
+        let vao = mesh.vao;
+        let submeshes = &mdl.submeshes;
+        let clippings = &mdl.clippings;
+        let lights = &self.frame_lights;
+        let ambient = self.ambient_color;
+        let skylight = self.skylight_color;
+
+        let mask_canvas = self.pool.take(gl, target_w, target_h)?;
+        let mut cached_clip: Option<(glow::Texture, &[usize])> = None;
+        let mut sub_idx = 0usize;
+
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target_fbo));
+            gl.viewport(0, 0, target_w, target_h);
+            apply_blend(gl, target_blend);
+            gl.disable(glow::DEPTH_TEST);
+            while sub_idx < submeshes.len() {
+                if let Some((clip_idx, clip)) = clippings
+                    .iter()
+                    .enumerate()
+                    .find(|(_, c)| c.target_submesh == sub_idx)
+                {
+                    let mask_tex = clip_masks[clip_idx];
+                    if cached_clip.is_none_or(|(mt, srcs)| mt != mask_tex || srcs != clip.src_submeshes.as_slice()) {
+                        mask_canvas.bind(gl);
+                        gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                        gl.clear(glow::COLOR_BUFFER_BIT);
+                        gl.enable(glow::BLEND);
+                        gl.blend_equation(glow::MAX);
+                        gl.blend_func(glow::ONE, glow::ONE);
+
+                        let cp = &mut self.puppet_clip_prog;
+                        cp.bind(gl);
+                        bind_puppet_transform_uniforms(
+                            gl,
+                            cp,
+                            canvas_min,
+                            canvas_size,
+                            transform,
+                            transform,
+                        );
+                        cp.set_i32(gl, "u_tex", 0);
+                        cp.set_i32(gl, "u_mask", 1);
+                        gl.active_texture(glow::TEXTURE0);
+                        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                        gl.active_texture(glow::TEXTURE1);
+                        gl.bind_texture(glow::TEXTURE_2D, Some(mask_tex));
+                        gl.bind_vertex_array(Some(vao));
+                        for &src_idx in &clip.src_submeshes {
+                            let src = submeshes[src_idx];
+                            if src.index_count > 0 {
+                                gl.draw_elements(
+                                    glow::TRIANGLES,
+                                    src.index_count as i32,
+                                    glow::UNSIGNED_SHORT,
+                                    (src.first_index * 2) as i32,
+                                );
+                            }
+                        }
+
+                        gl.blend_equation(glow::FUNC_ADD);
+                        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(target_fbo));
+                        gl.viewport(0, 0, target_w, target_h);
+                        apply_blend(gl, target_blend);
+                        cached_clip = Some((mask_tex, clip.src_submeshes.as_slice()));
+                    }
+
+                    let sub = submeshes[sub_idx];
+                    if sub.index_count > 0 {
+                        let p = &mut self.puppet_prog;
+                        let clip_mode = if clip.invert { 2 } else { 1 };
+                        bind_puppet_pass(
+                            gl,
+                            p,
+                            canvas_min,
+                            canvas_size,
+                            transform,
+                            transform,
+                            info,
+                            lighting,
+                            layer_z,
+                            lights,
+                            ambient,
+                            skylight,
+                            clip_mode,
+                        );
+                        p.set_i32(gl, "u_clip_tex", 2);
+                        gl.active_texture(glow::TEXTURE0);
+                        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                        gl.active_texture(glow::TEXTURE2);
+                        gl.bind_texture(glow::TEXTURE_2D, Some(mask_canvas.tex));
+                        gl.active_texture(glow::TEXTURE0);
+                        gl.bind_vertex_array(Some(vao));
+                        gl.draw_elements(
+                            glow::TRIANGLES,
+                            sub.index_count as i32,
+                            glow::UNSIGNED_SHORT,
+                            (sub.first_index * 2) as i32,
+                        );
+                    }
+                    sub_idx += 1;
+                } else {
+                    let run_start = submeshes[sub_idx].first_index;
+                    let mut run_count = submeshes[sub_idx].index_count;
+                    sub_idx += 1;
+                    while sub_idx < submeshes.len()
+                        && !clippings.iter().any(|c| c.target_submesh == sub_idx)
+                        && submeshes[sub_idx].first_index == run_start + run_count
+                    {
+                        run_count += submeshes[sub_idx].index_count;
+                        sub_idx += 1;
+                    }
+                    if run_count > 0 {
+                        let p = &mut self.puppet_prog;
+                        bind_puppet_pass(
+                            gl,
+                            p,
+                            canvas_min,
+                            canvas_size,
+                            transform,
+                            transform,
+                            info,
+                            lighting,
+                            layer_z,
+                            lights,
+                            ambient,
+                            skylight,
+                            0,
+                        );
+                        gl.active_texture(glow::TEXTURE0);
+                        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                        gl.bind_vertex_array(Some(vao));
+                        gl.draw_elements(
+                            glow::TRIANGLES,
+                            run_count as i32,
+                            glow::UNSIGNED_SHORT,
+                            (run_start * 2) as i32,
+                        );
+                    }
+                }
+            }
+            gl.bind_vertex_array(None);
+            gl.active_texture(glow::TEXTURE2);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.active_texture(glow::TEXTURE0);
+        }
+
+        self.pool.put(gl, mask_canvas);
+        Ok(())
     }
 
     fn draw_layer_canvas(
@@ -7999,6 +8350,8 @@ impl SceneRenderer {
                 projection_inverse,
                 composites: &self.composites,
                 self_id,
+                self_a: Some((canvas.tex, canvas.w as u32, canvas.h as u32)),
+                self_b: Some((tmp.tex, tmp.w as u32, tmp.h as u32)),
                 dependencies: &deps,
                 props: &self.properties,
                 media_thumbnail: self.media_thumb_tex.map(|(_, t, w, h)| (t, w, h)),
@@ -8501,6 +8854,51 @@ fn cover_uv_with_camera(
     ([sx, sy], [ox + du, oy + dv])
 }
 
+#[allow(clippy::too_many_arguments)]
+fn bind_puppet_transform_uniforms(
+    gl: &glow::Context,
+    p: &mut Program,
+    canvas_min: [f32; 2],
+    canvas_size: [f32; 2],
+    transform: Affine,
+    world_transform: Affine,
+) {
+    p.set_vec2(gl, "u_min", canvas_min[0], canvas_min[1]);
+    p.set_vec2(gl, "u_canvas", canvas_size[0], canvas_size[1]);
+    p.set_vec2(gl, "u_origin", transform.tx, transform.ty);
+    p.set_vec2(gl, "u_axis_x", transform.a, transform.b);
+    p.set_vec2(gl, "u_axis_y", transform.c, transform.d);
+    p.set_vec2(gl, "u_world_origin", world_transform.tx, world_transform.ty);
+    p.set_vec2(gl, "u_world_ax", world_transform.a, world_transform.b);
+    p.set_vec2(gl, "u_world_ay", world_transform.c, world_transform.d);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_puppet_pass(
+    gl: &glow::Context,
+    p: &mut Program,
+    canvas_min: [f32; 2],
+    canvas_size: [f32; 2],
+    transform: Affine,
+    world_transform: Affine,
+    info: &DrawInfo,
+    lighting: Option<LayerLighting>,
+    layer_z: f32,
+    lights: &[PackedLight],
+    ambient: [f32; 3],
+    skylight: [f32; 3],
+    clip_mode: i32,
+) {
+    p.bind(gl);
+    bind_puppet_transform_uniforms(gl, p, canvas_min, canvas_size, transform, world_transform);
+    p.set_vec4(gl, "u_color", info.color);
+    p.set_f32(gl, "u_brightness", info.brightness);
+    p.set_i32(gl, "u_premul", i32::from(info.premul));
+    p.set_i32(gl, "u_clip_mode", clip_mode);
+    p.set_i32(gl, "u_tex", 0);
+    upload_lighting_uniforms(gl, p, lighting, layer_z, lights, ambient, skylight);
+}
+
 fn upload_lighting_uniforms(
     gl: &glow::Context,
     prog: &mut Program,
@@ -8704,21 +9102,27 @@ fn parse_composite_tex_id(s: &str) -> Option<i64> {
     id_str.parse::<i64>().ok()
 }
 
-fn collect_composite_refs(v: &serde_json::Value, out: &mut std::collections::HashSet<i64>) {
+fn collect_composite_refs(
+    v: &serde_json::Value,
+    ignore_id: Option<i64>,
+    out: &mut std::collections::HashSet<i64>,
+) {
     match v {
         serde_json::Value::String(s) => {
             if let Some(id) = parse_composite_tex_id(s) {
-                out.insert(id);
+                if Some(id) != ignore_id {
+                    out.insert(id);
+                }
             }
         }
         serde_json::Value::Array(arr) => {
             for item in arr {
-                collect_composite_refs(item, out);
+                collect_composite_refs(item, ignore_id, out);
             }
         }
         serde_json::Value::Object(map) => {
             for val in map.values() {
-                collect_composite_refs(val, out);
+                collect_composite_refs(val, ignore_id, out);
             }
         }
         _ => {}
@@ -9133,6 +9537,8 @@ impl Renderer for SceneRenderer {
                         projection_inverse: identity4(),
                         composites: &self.composites,
                         self_id: obj_id,
+                        self_a: Some((canvas.tex, canvas.w as u32, canvas.h as u32)),
+                        self_b: Some((tmp.tex, tmp.w as u32, tmp.h as u32)),
                         dependencies: &deps,
                         props: &self.properties,
                         media_thumbnail: self.media_thumb_tex.map(|(_, t, w, h)| (t, w, h)),
@@ -9206,6 +9612,8 @@ impl Renderer for SceneRenderer {
                         projection_inverse: layer_projection_inverse(ortho, aabb_size),
                         composites: &self.composites,
                         self_id: obj_id,
+                        self_a: Some((canvas.tex, canvas.w as u32, canvas.h as u32)),
+                        self_b: Some((tmp.tex, tmp.w as u32, tmp.h as u32)),
                         dependencies: &deps,
                         props: &self.properties,
                         media_thumbnail: self.media_thumb_tex.map(|(_, t, w, h)| (t, w, h)),
@@ -9325,6 +9733,8 @@ impl Renderer for SceneRenderer {
                         projection_inverse: layer_projection_inverse(ortho, aabb_size),
                         composites: &self.composites,
                         self_id: obj_id,
+                        self_a: Some((canvas.tex, canvas.w as u32, canvas.h as u32)),
+                        self_b: Some((tmp.tex, tmp.w as u32, tmp.h as u32)),
                         dependencies: &deps,
                         props: &self.properties,
                         media_thumbnail: self.media_thumb_tex.map(|(_, t, w, h)| (t, w, h)),
@@ -9407,15 +9817,24 @@ impl Renderer for SceneRenderer {
                     texture,
                     tex_size,
                     bounds,
+                    mdl,
+                    clip_masks,
                     ..
-                } => Some((*texture, *tex_size, *bounds)),
+                } => Some((
+                    *texture,
+                    *tex_size,
+                    *bounds,
+                    !mdl.clippings.is_empty()
+                        && !mdl.submeshes.is_empty()
+                        && clip_masks.len() == mdl.clippings.len(),
+                )),
                 _ => None,
             };
 
             let layer_z = self.objects[i].world_mat4.transform_point([0.0, 0.0, 0.0])[2];
             let lighting = self.objects[i].lighting;
 
-            if let Some((raw_tex, tex_size, bounds)) = puppet_info {
+            if let Some((raw_tex, tex_size, bounds, is_clipped)) = puppet_info {
                 let mut effect_canvases: Option<(Canvas, Canvas, bool)> = None;
                 if has_effects {
                     let tex_world = [tex_size[0].max(1) as f32, tex_size[1].max(1) as f32];
@@ -9483,26 +9902,52 @@ impl Renderer for SceneRenderer {
                     effect_canvases = Some((canvas, tmp, flip));
                 }
 
+                let active_tex = match draw.kind {
+                    DrawKind::Puppet { texture, .. } => texture,
+                    _ => raw_tex,
+                };
+
                 if !capture_comp && (color_blend == 0 || color_blend == 31) {
                     if is_vis {
-                        let scene = self.scene.as_ref().unwrap();
+                        let (scene_fbo, scene_w, scene_h) = {
+                            let scene = self.scene.as_ref().unwrap();
+                            (scene.fbo, scene.w, scene.h)
+                        };
                         unsafe {
-                            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(scene.fbo));
-                            gl.viewport(0, 0, scene.w, scene.h);
+                            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(scene_fbo));
+                            gl.viewport(0, 0, scene_w, scene_h);
                         }
                         apply_blend(gl, blend);
                         draw.premul = is_premul_blend(blend);
-                        self.draw_content(
-                            gl,
-                            &draw,
-                            transform,
-                            transform,
-                            layer_z,
-                            lighting,
-                            [0.0; 4],
-                            [0.0, 0.0],
-                            ortho,
-                        );
+                        if is_clipped {
+                            self.draw_puppet_clipped(
+                                gl,
+                                i,
+                                active_tex,
+                                scene_fbo,
+                                scene_w,
+                                scene_h,
+                                blend,
+                                &draw,
+                                transform,
+                                layer_z,
+                                lighting,
+                                [0.0, 0.0],
+                                ortho,
+                            )?;
+                        } else {
+                            self.draw_content(
+                                gl,
+                                &draw,
+                                transform,
+                                transform,
+                                layer_z,
+                                lighting,
+                                [0.0; 4],
+                                [0.0, 0.0],
+                                ortho,
+                            );
+                        }
                     }
                 } else {
                     let (pmin_raw, pmax_raw) = transformed_aabb(transform, bounds.0, bounds.1);
@@ -9525,17 +9970,35 @@ impl Renderer for SceneRenderer {
                         );
                     }
                     draw.premul = false;
-                    self.draw_content(
-                        gl,
-                        &draw,
-                        transform,
-                        transform,
-                        layer_z,
-                        lighting,
-                        [0.0; 4],
-                        pmin,
-                        psize,
-                    );
+                    if is_clipped {
+                        self.draw_puppet_clipped(
+                            gl,
+                            i,
+                            active_tex,
+                            out_canvas.fbo,
+                            out_canvas.w,
+                            out_canvas.h,
+                            LayerBlend::Normal,
+                            &draw,
+                            transform,
+                            layer_z,
+                            lighting,
+                            pmin,
+                            psize,
+                        )?;
+                    } else {
+                        self.draw_content(
+                            gl,
+                            &draw,
+                            transform,
+                            transform,
+                            layer_z,
+                            lighting,
+                            [0.0; 4],
+                            pmin,
+                            psize,
+                        );
+                    }
                     if capture_comp {
                         if let Some(id) = obj_id {
                             self.capture_layer_composite(gl, id, &out_canvas)?;
@@ -9832,6 +10295,7 @@ impl Renderer for SceneRenderer {
         }
         self.content_prog.destroy(gl);
         self.puppet_prog.destroy(gl);
+        self.puppet_clip_prog.destroy(gl);
         self.composite_prog.destroy(gl);
         self.blend_prog.destroy(gl);
         self.copy_prog.destroy(gl);
@@ -10851,5 +11315,24 @@ mod tests {
         assert!((paths[0].total_duration - 2.5).abs() < 1e-5);
         assert!(parse_camera_paths_json(r#"{ "paths": [] }"#).is_empty());
         assert!(parse_camera_paths_json("not json").is_empty());
+    }
+
+    #[test]
+    fn collect_composite_refs_ignores_self_id() {
+        let obj = serde_json::json!({
+            "id": 714,
+            "effects": [{
+                "passes": [{
+                    "textures": [
+                        "_rt_imageLayerComposite_714_b",
+                        "_rt_imageLayerComposite_900_a"
+                    ]
+                }]
+            }]
+        });
+        let mut refs = std::collections::HashSet::new();
+        collect_composite_refs(&obj, Some(714), &mut refs);
+        assert!(!refs.contains(&714));
+        assert!(refs.contains(&900));
     }
 }

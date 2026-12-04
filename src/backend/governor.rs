@@ -14,6 +14,17 @@ use calloop::channel::Sender;
 
 use crate::render::character::WindowRect;
 
+static CHARACTER_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_character_active(on: bool) {
+    CHARACTER_ACTIVE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn character_active() -> bool {
+    CHARACTER_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Debug, Clone)]
 pub enum GovernorEvent {
     WindowState {
@@ -21,6 +32,7 @@ pub enum GovernorEvent {
         maximized: bool,
         active_rect: Option<WindowRect>,
     },
+    TiledMonitors(Vec<String>),
     FocusedMonitor(String),
     CursorPos(f32, f32),
     Power,
@@ -41,6 +53,9 @@ fn run(tx: Sender<GovernorEvent>) {
             maximized: max,
             active_rect: rect,
         });
+    }
+    if let Some(tiled) = super::compositor::current().tiled_monitors() {
+        let _ = tx.send(GovernorEvent::TiledMonitors(tiled));
     }
 
     super::compositor::current().run(tx);
@@ -644,6 +659,42 @@ pub(super) fn query_niri_window(sock: &Path) -> Option<(bool, bool, Option<Windo
     Some((fullscreen, maximized, rect))
 }
 
+pub(super) fn query_niri_tiled_monitors(sock: &Path) -> Option<Vec<String>> {
+    let ws_list = niri_request(sock, "\"Workspaces\"")?
+        .get("Workspaces")?
+        .as_array()?
+        .clone();
+    let windows = niri_request(sock, "\"Windows\"")?
+        .get("Windows")?
+        .as_array()?
+        .clone();
+    let mut active_ws: Vec<(u64, String)> = Vec::new();
+    for w in &ws_list {
+        if w.get("is_active").and_then(|v| v.as_bool()) == Some(true) {
+            if let (Some(id), Some(out)) = (
+                w.get("id").and_then(|v| v.as_u64()),
+                w.get("output").and_then(|o| o.as_str()),
+            ) {
+                active_ws.push((id, out.to_string()));
+            }
+        }
+    }
+    let mut tiled: Vec<String> = windows
+        .iter()
+        .filter(|w| w.get("is_floating").and_then(|v| v.as_bool()) != Some(true))
+        .filter_map(|w| {
+            let wid = w.get("workspace_id")?.as_u64()?;
+            active_ws
+                .iter()
+                .find(|(id, _)| *id == wid)
+                .map(|(_, out)| out.clone())
+        })
+        .collect();
+    tiled.sort();
+    tiled.dedup();
+    Some(tiled)
+}
+
 pub(super) fn run_niri(tx: Sender<GovernorEvent>, sock: &Path) {
     let Ok(mut stream) = UnixStream::connect(sock) else {
         poll_forever(tx);
@@ -742,6 +793,7 @@ pub(super) fn run_niri(tx: Sender<GovernorEvent>, sock: &Path) {
         .name("anima-niri-refresh".into())
         .spawn(move || {
             let mut last_output = String::new();
+            let mut last_tiled: Option<Vec<String>> = None;
             loop {
                 if !NIRI_DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(8));
@@ -767,6 +819,14 @@ pub(super) fn run_niri(tx: Sender<GovernorEvent>, sock: &Path) {
                         .is_err()
                     {
                         return;
+                    }
+                }
+                if let Some(tiled) = query_niri_tiled_monitors(&sock_bg) {
+                    if last_tiled.as_ref() != Some(&tiled) {
+                        last_tiled = Some(tiled.clone());
+                        if tx_bg.send(GovernorEvent::TiledMonitors(tiled)).is_err() {
+                            return;
+                        }
                     }
                 }
                 std::thread::sleep(Duration::from_millis(33));

@@ -32,6 +32,10 @@ impl Compositor for Niri {
         governor::query_niri_window(&self.sock)
     }
 
+    fn tiled_monitors(&self) -> Option<Vec<String>> {
+        governor::query_niri_tiled_monitors(&self.sock)
+    }
+
     fn strip(&self) -> Option<Strip> {
         *governor::STRIP.lock().unwrap()
     }

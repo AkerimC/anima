@@ -36,6 +36,10 @@ impl Compositor for Hyprland {
         query_hypr_active_window()
     }
 
+    fn tiled_monitors(&self) -> Option<Vec<String>> {
+        query_hypr_tiled_monitors()
+    }
+
     fn strip(&self) -> Option<Strip> {
         hypr_view()
     }
@@ -99,14 +103,32 @@ fn run(tx: Sender<GovernorEvent>) {
     super::pointer::spawn(tx.clone(), bounds.clone(), true);
 
     // Lightweight cursor + active window geometry tracker (handles dragging/resizing windows smoothly).
+    // Stays idle without querying `.socket.sock` while desktop characters are disabled.
     let tx_poll = tx.clone();
     std::thread::Builder::new()
         .name("anima-cursor".into())
         .spawn(move || {
             let mut ticks = 0u32;
+            let mut idle_ticks = 0u32;
+            let mut was_char_active = super::governor::character_active();
             let mut last_pos = (-1.0f32, -1.0f32);
             let mut last_rect: Option<WindowRect> = None;
             loop {
+                let char_active = super::governor::character_active();
+                if !char_active {
+                    was_char_active = false;
+                    idle_ticks = idle_ticks.wrapping_add(1);
+                    if idle_ticks.is_multiple_of(6) && tx_poll.send(GovernorEvent::Power).is_err() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+                if !was_char_active {
+                    was_char_active = true;
+                    update_hypr_strip();
+                }
+
                 if let Some((x, y)) = query_hypr_cursor() {
                     if (x - last_pos.0).abs() > 1.0 || (y - last_pos.1).abs() > 1.0 {
                         last_pos = (x, y);
@@ -144,19 +166,35 @@ fn run(tx: Sender<GovernorEvent>) {
         })
         .ok();
 
-    update_hypr_strip();
+    if super::governor::character_active() {
+        update_hypr_strip();
+    }
     log::info!("listening to Hyprland events at {}", path.display());
     let reader = BufReader::new(stream);
+    let mut last_tiled: Option<Vec<String>> = None;
+    let mut saw_activewindow_v2 = false;
+    let mut last_active_v2 = String::new();
     for line in reader.lines() {
         let Ok(line) = line else { break };
-        super::desktop::window_event(&line);
+        let char_active = super::governor::character_active();
+        if char_active {
+            super::desktop::window_event(&line);
 
-        if ["workspace>>", "focusedmon>>", "createworkspace>>", "destroyworkspace>>", "moveworkspace>>",
-            "openwindow>>", "closewindow>>", "movewindow>>"]
+            if [
+                "workspace>>",
+                "focusedmon>>",
+                "createworkspace>>",
+                "destroyworkspace>>",
+                "moveworkspace>>",
+                "openwindow>>",
+                "closewindow>>",
+                "movewindow>>",
+            ]
             .iter()
             .any(|k| line.starts_with(k))
-        {
-            update_hypr_strip();
+            {
+                update_hypr_strip();
+            }
         }
 
         if let Some(rest) = line.strip_prefix("focusedmon>>") {
@@ -171,19 +209,45 @@ fn run(tx: Sender<GovernorEvent>) {
                     return;
                 }
             }
-            continue;
         }
 
-        let relevant = line.starts_with("fullscreen>>")
-            || line.starts_with("activewindow>>")
-            || line.starts_with("workspace>>")
-            || line.starts_with("createwindow>>")
-            || line.starts_with("closewindow>>")
-            || line.starts_with("movewindow>>")
-            || line.starts_with("openwindow>>")
-            || line.starts_with("changefloatingmode>>");
+        let layout_changed = [
+            "workspace>>",
+            "activespecial>>",
+            "focusedmon>>",
+            "fullscreen>>",
+            "openwindow>>",
+            "closewindow>>",
+            "movewindow>>",
+            "changefloatingmode>>",
+        ]
+        .iter()
+        .any(|k| line.starts_with(k));
 
-        if relevant {
+        if layout_changed {
+            if let Some(tiled) = query_hypr_tiled_monitors() {
+                if last_tiled.as_ref() != Some(&tiled) {
+                    last_tiled = Some(tiled.clone());
+                    if tx.send(GovernorEvent::TiledMonitors(tiled)).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+
+        let focus_changed = if let Some(addr) = line.strip_prefix("activewindowv2>>") {
+            saw_activewindow_v2 = true;
+            if addr != last_active_v2 {
+                last_active_v2 = addr.to_string();
+                true
+            } else {
+                false
+            }
+        } else {
+            !saw_activewindow_v2 && line.starts_with("activewindow>>")
+        };
+
+        if layout_changed || focus_changed || (char_active && line.starts_with("createwindow>>")) {
             if let Some((fs, max, rect)) = query_hypr_active_window() {
                 if tx
                     .send(GovernorEvent::WindowState {
@@ -753,4 +817,138 @@ fn hypr_monitor_x(sock1: &Path, index: i64) -> Option<f32> {
     let mons: serde_json::Value = serde_json::from_str(&hypr_request(sock1, b"j/monitors")?).ok()?;
     let mon = mons.as_array()?.iter().find(|m| m["id"].as_i64() == Some(index))?;
     Some(mon["x"].as_f64().unwrap_or(0.0) as f32)
+}
+
+fn parse_hypr_tiled_monitors(
+    monitors: &serde_json::Value,
+    clients: &serde_json::Value,
+) -> Option<Vec<String>> {
+    let mons = monitors.as_array()?;
+    let clients = clients.as_array()?;
+    let mut out = Vec::new();
+    for m in mons {
+        let Some(mon_id) = m["id"].as_i64() else {
+            continue;
+        };
+        let Some(name) = m["name"].as_str() else {
+            continue;
+        };
+        let active_ws = m["activeWorkspace"]["id"].as_i64();
+        let special_ws = m["specialWorkspace"]["name"].as_str().unwrap_or("");
+        let has_tiled = clients.iter().any(|c| {
+            c["mapped"].as_bool() == Some(true)
+                && c["hidden"].as_bool() != Some(true)
+                && c["class"].as_str() != Some(super::charwin::APP_ID)
+                && c["monitor"].as_i64() == Some(mon_id)
+                && (c["floating"].as_bool() != Some(true)
+                    || c["fullscreen"].as_i64().unwrap_or(0) >= 1)
+                && ((active_ws.is_some() && c["workspace"]["id"].as_i64() == active_ws)
+                    || (!special_ws.is_empty()
+                        && c["workspace"]["name"].as_str() == Some(special_ws)))
+        });
+        if has_tiled {
+            out.push(name.to_string());
+        }
+    }
+    out.sort();
+    out.dedup();
+    Some(out)
+}
+
+fn query_hypr_tiled_monitors() -> Option<Vec<String>> {
+    let sock1 = hypr_socket1()?;
+    let mons: serde_json::Value = serde_json::from_str(&hypr_request(&sock1, b"j/monitors")?).ok()?;
+    let clients: serde_json::Value = serde_json::from_str(&hypr_request(&sock1, b"j/clients")?).ok()?;
+    parse_hypr_tiled_monitors(&mons, &clients)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hypr_tiled_monitors() {
+        let monitors = serde_json::json!([
+            {
+                "id": 0,
+                "name": "eDP-1",
+                "activeWorkspace": { "id": 1, "name": "1" },
+                "specialWorkspace": { "id": 0, "name": "" }
+            },
+            {
+                "id": 1,
+                "name": "DP-1",
+                "activeWorkspace": { "id": 2, "name": "2" },
+                "specialWorkspace": { "id": 0, "name": "" }
+            },
+            {
+                "id": 2,
+                "name": "HDMI-A-1",
+                "activeWorkspace": { "id": 3, "name": "3" },
+                "specialWorkspace": { "id": -98, "name": "special:magic" }
+            }
+        ]);
+        let clients = serde_json::json!([
+            // eDP-1: mapped tiled client on activeWorkspace
+            {
+                "mapped": true,
+                "hidden": false,
+                "floating": false,
+                "fullscreen": 0,
+                "monitor": 0,
+                "class": "foot",
+                "workspace": { "id": 1, "name": "1" }
+            },
+            // DP-1: only floating (non-fullscreen) and anima charwin clients
+            {
+                "mapped": true,
+                "hidden": false,
+                "floating": true,
+                "fullscreen": 0,
+                "monitor": 1,
+                "class": "pavucontrol",
+                "workspace": { "id": 2, "name": "2" }
+            },
+            {
+                "mapped": true,
+                "hidden": false,
+                "floating": false,
+                "fullscreen": 0,
+                "monitor": 1,
+                "class": super::super::charwin::APP_ID,
+                "workspace": { "id": 2, "name": "2" }
+            },
+            // HDMI-A-1: empty normal workspace, tiled client on open specialWorkspace
+            {
+                "mapped": true,
+                "hidden": false,
+                "floating": false,
+                "fullscreen": 0,
+                "monitor": 2,
+                "class": "btop",
+                "workspace": { "id": -98, "name": "special:magic" }
+            }
+        ]);
+        assert_eq!(
+            parse_hypr_tiled_monitors(&monitors, &clients),
+            Some(vec!["HDMI-A-1".to_string(), "eDP-1".to_string()])
+        );
+
+        // Floating-only client counts as non-tiled when fullscreen == 0
+        let float_only = serde_json::json!([
+            {
+                "mapped": true,
+                "hidden": false,
+                "floating": true,
+                "fullscreen": 0,
+                "monitor": 0,
+                "class": "foot",
+                "workspace": { "id": 1, "name": "1" }
+            }
+        ]);
+        assert_eq!(
+            parse_hypr_tiled_monitors(&monitors, &float_only),
+            Some(Vec::new())
+        );
+    }
 }

@@ -407,10 +407,15 @@ fn trim_allocator() {
 }
 
 fn synthetic_frame(width: i32, height: i32, frame_idx: u64, time: f64) -> FrameInfo {
+    let loud = std::env::var_os("ANIMA_VERIFY_LOUD").is_some();
     let mut spectrum = [0.0f32; 64];
     for (i, slot) in spectrum.iter_mut().enumerate() {
         let phase = (i as f32) * 0.25 + (time as f32) * 3.0;
-        *slot = (0.18 + 0.14 * phase.sin()).clamp(0.02, 1.0);
+        *slot = if loud {
+            (0.80 + 0.15 * phase.sin()).clamp(0.65, 0.95)
+        } else {
+            (0.18 + 0.14 * phase.sin()).clamp(0.02, 1.0)
+        };
     }
     let wf = width.max(1) as f32;
     let hf = height.max(1) as f32;
@@ -423,9 +428,9 @@ fn synthetic_frame(width: i32, height: i32, frame_idx: u64, time: f64) -> FrameI
         delta: 1.0 / 30.0,
         frame: frame_idx,
         paused: false,
-        audio: [0.35, 0.28, 0.22, 0.30],
+        audio: if loud { [0.85, 0.75, 0.65, 0.80] } else { [0.35, 0.28, 0.22, 0.30] },
         spectrum,
-        beat: if frame_idx.is_multiple_of(2) { 0.45 } else { 0.1 },
+        beat: if loud { 0.9 } else if frame_idx.is_multiple_of(2) { 0.45 } else { 0.1 },
         mouth: [0.25, 0.0, 0.1, 0.5],
         mouse: [mx, my],
         mouse_down: false,

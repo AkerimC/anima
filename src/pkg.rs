@@ -148,6 +148,13 @@ impl PackageFs {
 
     /// Load an image or `.tex` texture by relative path (or material path).
     pub fn load_rgba(&self, rel: &str) -> Result<DecodedTex> {
+        self.load_rgba_depth(rel, 0)
+    }
+
+    fn load_rgba_depth(&self, rel: &str, depth: u8) -> Result<DecodedTex> {
+        if depth > 4 {
+            bail!("material texture reference cycle exceeded depth limit: {rel}");
+        }
         let key = normalize_key(rel);
 
         for cand in &texture_candidates(rel) {
@@ -183,7 +190,7 @@ impl PackageFs {
                             .and_then(|a| a.first())
                             .and_then(|v| v.as_str())
                         {
-                            return self.load_rgba(tex_name);
+                            return self.load_rgba_depth(tex_name, depth + 1);
                         }
                     }
                 }
@@ -197,7 +204,17 @@ impl PackageFs {
     pub fn unpack_to(&self, dest_dir: &Path) -> Result<usize> {
         let mut count = 0;
         for (rel, data) in &self.entries {
-            let out_path = dest_dir.join(rel);
+            let safe_rel: PathBuf = Path::new(rel)
+                .components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(p) => Some(p),
+                    _ => None,
+                })
+                .collect();
+            if safe_rel.as_os_str().is_empty() {
+                continue;
+            }
+            let out_path = dest_dir.join(safe_rel);
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -546,7 +563,7 @@ fn parse_texs_spritesheet(data: &[u8], img_w: u32, img_h: u32) -> Option<Sprites
         return None;
     }
     let frame0_off = if ver >= b'3' { idx + 21 } else { idx + 13 };
-    if frame0_off + 28 > data.len() {
+    if frame0_off + 32 > data.len() {
         return None;
     }
     let f = |off: usize| -> f32 {
@@ -1028,8 +1045,41 @@ pub fn lz4_decompress_block(input: &[u8], expected_size: usize) -> Result<Vec<u8
     Ok(out)
 }
 
+fn checked_tex_dims(w: u32, h: u32) -> Result<(usize, usize, usize)> {
+    if w == 0 || h == 0 || w > 32768 || h > 32768 {
+        bail!("invalid .tex dimensions: {w}x{h}");
+    }
+    let pixels = (w as usize)
+        .checked_mul(h as usize)
+        .ok_or_else(|| anyhow::anyhow!(".tex pixel count overflow: {w}x{h}"))?;
+    let out_bytes = pixels
+        .checked_mul(4)
+        .ok_or_else(|| anyhow::anyhow!(".tex RGBA buffer overflow: {w}x{h}"))?;
+    Ok((pixels, out_bytes, w as usize))
+}
+
+fn checked_dxt_grid(
+    w: u32,
+    h: u32,
+    block_bytes: usize,
+    label: &str,
+    data_len: usize,
+) -> Result<(usize, usize, usize)> {
+    let (_, out_bytes, _) = checked_tex_dims(w, h)?;
+    let bw = (w as usize).div_ceil(4);
+    let bh = (h as usize).div_ceil(4);
+    let needed = bw
+        .checked_mul(bh)
+        .and_then(|n| n.checked_mul(block_bytes))
+        .ok_or_else(|| anyhow::anyhow!("{label} size overflow"))?;
+    if data_len < needed {
+        bail!("{label} buffer too short");
+    }
+    Ok((bw, bh, out_bytes))
+}
+
 fn decode_rgba8(data: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
-    let needed = (w as usize) * (h as usize) * 4;
+    let (_, needed, _) = checked_tex_dims(w, h)?;
     if data.len() < needed {
         bail!("RGBA8 buffer too short: {} < {}", data.len(), needed);
     }
@@ -1037,11 +1087,14 @@ fn decode_rgba8(data: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
 }
 
 fn decode_rg88(data: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
-    let pixels = (w as usize) * (h as usize);
-    if data.len() < pixels * 2 {
+    let (pixels, out_bytes, _) = checked_tex_dims(w, h)?;
+    let needed = pixels
+        .checked_mul(2)
+        .ok_or_else(|| anyhow::anyhow!("RG88 size overflow"))?;
+    if data.len() < needed {
         bail!("RG88 buffer too short");
     }
-    let mut out = Vec::with_capacity(pixels * 4);
+    let mut out = Vec::with_capacity(out_bytes);
     for i in 0..pixels {
         let r = data[i * 2];
         let g = data[i * 2 + 1];
@@ -1051,11 +1104,11 @@ fn decode_rg88(data: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
 }
 
 fn decode_r8(data: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
-    let pixels = (w as usize) * (h as usize);
+    let (pixels, out_bytes, _) = checked_tex_dims(w, h)?;
     if data.len() < pixels {
         bail!("R8 buffer too short");
     }
-    let mut out = Vec::with_capacity(pixels * 4);
+    let mut out = Vec::with_capacity(out_bytes);
     for &v in &data[..pixels] {
         out.extend_from_slice(&[v, v, v, v]);
     }
@@ -1063,12 +1116,8 @@ fn decode_r8(data: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
 }
 
 fn decode_dxt1(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
-    let bw = ((width + 3) / 4) as usize;
-    let bh = ((height + 3) / 4) as usize;
-    if data.len() < bw * bh * 8 {
-        bail!("DXT1 buffer too short");
-    }
-    let mut out = vec![0u8; (width as usize) * (height as usize) * 4];
+    let (bw, bh, out_bytes) = checked_dxt_grid(width, height, 8, "DXT1", data.len())?;
+    let mut out = vec![0u8; out_bytes];
     let mut offset = 0;
 
     for by in 0..bh {
@@ -1105,12 +1154,8 @@ fn decode_dxt1(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
 }
 
 fn decode_dxt3(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
-    let bw = ((width + 3) / 4) as usize;
-    let bh = ((height + 3) / 4) as usize;
-    if data.len() < bw * bh * 16 {
-        bail!("DXT3 buffer too short");
-    }
-    let mut out = vec![0u8; (width as usize) * (height as usize) * 4];
+    let (bw, bh, out_bytes) = checked_dxt_grid(width, height, 16, "DXT3", data.len())?;
+    let mut out = vec![0u8; out_bytes];
     let mut offset = 0;
 
     for by in 0..bh {
@@ -1153,12 +1198,8 @@ fn decode_dxt3(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
 }
 
 fn decode_dxt5(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
-    let bw = ((width + 3) / 4) as usize;
-    let bh = ((height + 3) / 4) as usize;
-    if data.len() < bw * bh * 16 {
-        bail!("DXT5 buffer too short");
-    }
-    let mut out = vec![0u8; (width as usize) * (height as usize) * 4];
+    let (bw, bh, out_bytes) = checked_dxt_grid(width, height, 16, "DXT5", data.len())?;
+    let mut out = vec![0u8; out_bytes];
     let mut offset = 0;
 
     for by in 0..bh {
@@ -1510,5 +1551,19 @@ mod tests {
         let mut c = a.clone();
         c.push(1);
         assert_ne!(atlas_hash(&a), atlas_hash(&c));
+    }
+
+    #[test]
+    fn tex_decoders_reject_overflow_and_truncated_spritesheet() {
+        assert!(decode_dxt1(&[0u8; 64], u32::MAX, 4).is_err());
+        assert!(decode_rgba8(&[0u8; 64], 0, 16).is_err());
+
+        // TEXS0002 with frame0 payload truncated between bytes 28 and 31.
+        let mut trunc = b"TEXV0005\0TEXI0001\0".to_vec();
+        trunc.extend_from_slice(b"TEXS0002");
+        trunc.push(0);
+        trunc.extend_from_slice(&1u32.to_le_bytes()); // frames = 1 at idx+9..idx+13
+        trunc.extend_from_slice(&[0u8; 29]); // 13 + 29 = 42 < frame0_off(13) + 32
+        assert!(parse_texs_spritesheet(&trunc, 64, 64).is_none());
     }
 }

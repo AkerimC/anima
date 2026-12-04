@@ -527,7 +527,7 @@ fn clean_track_metadata(raw_artist: &str, raw_title: &str) -> (String, String) {
                     || inside.contains("hd")
                     || inside.contains("4k")
                 {
-                    title.replace_range(start..=end, "");
+                    title.replace_range(start..end + close.len_utf8(), "");
                     title = title.trim().to_string();
                     continue;
                 }
@@ -545,6 +545,31 @@ fn clean_track_metadata(raw_artist: &str, raw_title: &str) -> (String, String) {
     (artist.trim().to_string(), title.trim().to_string())
 }
 
+fn percent_decode_uri_path(raw: &str) -> PathBuf {
+    let without_auth = if let Some(rest) = raw.strip_prefix("localhost/") {
+        format!("/{rest}")
+    } else {
+        raw.to_string()
+    };
+    let bytes = without_auth.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    PathBuf::from(String::from_utf8_lossy(&out).into_owned())
+}
+
 fn fetch_lyrics_for_track(track: &MprisTrack) -> (Vec<LyricLine>, bool) {
     // 1. Embedded MPRIS lyrics
     if !track.embedded_lyrics.trim().is_empty() {
@@ -556,7 +581,7 @@ fn fetch_lyrics_for_track(track: &MprisTrack) -> (Vec<LyricLine>, bool) {
 
     // 2. Local .lrc next to file:// media URL
     if let Some(local_path) = track.url.strip_prefix("file://") {
-        let p = PathBuf::from(local_path).with_extension("lrc");
+        let p = percent_decode_uri_path(local_path).with_extension("lrc");
         if let Ok(content) = fs::read_to_string(&p) {
             let parsed = parse_lrc_or_plain(&content, track.duration_sec);
             if !parsed.0.is_empty() {
@@ -941,5 +966,18 @@ mod tests {
         );
         assert_eq!(artist, "Kenshi Yonezu");
         assert_eq!(title, "IRIS OUT");
+
+        // Multi-byte CJK brackets (`【` / `】`) must not slice inside a char boundary.
+        let (a2, t2) = clean_track_metadata(
+            "Yoasobi",
+            "ゆらぎ【Official MV】 【4K Video】",
+        );
+        assert_eq!(a2, "Yoasobi");
+        assert_eq!(t2, "ゆらぎ");
+
+        assert_eq!(
+            percent_decode_uri_path("localhost/home/krm/My%20Music/%E3%82%86%E3%82%89.mp3"),
+            PathBuf::from("/home/krm/My Music/ゆら.mp3")
+        );
     }
 }

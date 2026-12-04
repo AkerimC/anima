@@ -176,6 +176,30 @@ fn eval_curve(pts: &[Keyframe], frame: f32) -> f32 {
     pts.last().map(|k| k.value).unwrap_or(0.0)
 }
 
+fn eval_curve_wrapped(pts: &[Keyframe], frame: f32, length: f32) -> f32 {
+    if pts.len() < 2 {
+        return eval_curve(pts, frame);
+    }
+    let first = &pts[0];
+    let last = pts.last().unwrap();
+    if length <= last.frame {
+        return eval_curve(pts, frame);
+    }
+    let f = if frame < first.frame {
+        frame + length
+    } else {
+        frame
+    };
+    if f <= last.frame {
+        return eval_curve(pts, f);
+    }
+    let wrapped_first = Keyframe {
+        frame: length + first.frame,
+        ..*first
+    };
+    eval_bezier_segment(last, &wrapped_first, f)
+}
+
 impl KeyTrack {
     /// Parse a property/constant object containing an `"animation"` definition.
     pub fn parse(v: &serde_json::Value) -> Option<Self> {
@@ -362,8 +386,13 @@ impl KeyTrack {
     /// values across all four channels.
     pub fn eval(&self) -> [f32; 4] {
         let mut out = [0.0f32; 4];
+        let wrapped = self.mode == TrackMode::Loop && self.wrap_loop;
         for (i, pts) in self.curves.iter().enumerate().take(4) {
-            out[i] = eval_curve(pts, self.frame);
+            out[i] = if wrapped {
+                eval_curve_wrapped(pts, self.frame, self.length)
+            } else {
+                eval_curve(pts, self.frame)
+            };
         }
         if self.curves.len() == 1 {
             out[1] = out[0];
@@ -521,5 +550,26 @@ mod tests {
         mt.set_frame(4.0);
         assert!(!mt.mirror_reverse);
         assert!((mt.frame - 4.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn wrap_loop_interpolates_across_end_to_start_seam() {
+        let base_opts = json!({
+            "c0": [
+                { "frame": 0, "value": 1.0 },
+                { "frame": 10, "value": 0.0 }
+            ]
+        });
+        let mut wrap_raw = base_opts.clone();
+        wrap_raw["options"] = json!({ "fps": 10, "length": 20, "mode": "loop", "wraploop": true });
+        let mut wrapped = KeyTrack::parse(&json!({ "animation": wrap_raw })).expect("wrapped");
+        wrapped.set_frame(15.0);
+        assert!((wrapped.eval()[0] - 0.5).abs() < 1e-4);
+
+        let mut hold_raw = base_opts;
+        hold_raw["options"] = json!({ "fps": 10, "length": 20, "mode": "loop", "wraploop": false });
+        let mut held = KeyTrack::parse(&json!({ "animation": hold_raw })).expect("held");
+        held.set_frame(15.0);
+        assert!((held.eval()[0] - 0.0).abs() < 1e-4);
     }
 }

@@ -43,7 +43,13 @@ fn main() -> Result<()> {
     if ipc::request(&socket, &Request::Ping).is_ok() {
         if args.replace {
             let _ = ipc::request(&socket, &Request::Quit);
-            std::thread::sleep(std::time::Duration::from_millis(400));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if !socket.exists() && ipc::request(&socket, &Request::Ping).is_err() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
         } else {
             eprintln!(
                 "animad is already running (socket {}). Use --replace to restart.",
